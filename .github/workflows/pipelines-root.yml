@@ -122,15 +122,12 @@ jobs:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ secrets.PIPELINES_GRUNTWORK_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ secrets.PIPELINES_CUSTOMER_ORG_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
           INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
-          ORG_REPO_ADMIN_TOKEN: ${{ secrets.ORG_REPO_ADMIN_TOKEN }}
         with:
           token_requests: |
             [
               {"name": "gruntwork_read", "path": "pipelines-read/gruntwork-io", "fallback_env": "PIPELINES_GRUNTWORK_READ_TOKEN"},
               {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"},
-              {"name": "propose_infra_change", "path": "propose-infra-change/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"},
-              {"name": "infra_root_write", "path": "infra-root-write/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"},
-              {"name": "org_repo_admin", "path": "org-repo-admin/${{ github.repository_owner }}", "fallback_env": "ORG_REPO_ADMIN_TOKEN"}
+              {"name": "propose_infra_change", "path": "propose-infra-change/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
             ]
           api_base_url: ${{ inputs.api_base_url }}
 
@@ -179,13 +176,54 @@ jobs:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
 
+      # Must match the deploy run definition used by Gruntwork's token service to gate the
+      # infra-root-write and org-repo-admin scopes, and by the Pipelines CLI preflight checks.
+      - name: Determine if this is a deploy run
+        id: deploy_run
+        working-directory: ./infra-live-repo
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          # Preflight reports config errors on the PR, so an unreadable config must not fail this step.
+          if ! deploy_branch_name=$(pipelines config repository | jq -r '.Repository.DeployBranchName'); then
+            echo "::warning::Could not read the deploy branch from the Pipelines config. Treating this run as a non-deploy run."
+            deploy_branch_name=""
+          fi
+          is_deploy_run=false
+          case "$EVENT_NAME" in
+            push | workflow_dispatch | schedule | repository_dispatch)
+              if [[ "$REF" == "refs/heads/$deploy_branch_name" ]]; then
+                is_deploy_run=true
+              fi
+              ;;
+          esac
+          echo "Deploy branch: $deploy_branch_name, event: $EVENT_NAME, ref: $REF, deploy run: $is_deploy_run"
+          echo "is_deploy_run=$is_deploy_run" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch Pipeline Write Tokens
+        id: pipelines-write-tokens
+        if: steps.deploy_run.outputs.is_deploy_run == 'true'
+        uses: ./pipelines-credentials
+        env:
+          INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
+          ORG_REPO_ADMIN_TOKEN: ${{ secrets.ORG_REPO_ADMIN_TOKEN }}
+        with:
+          token_requests: |
+            [
+              {"name": "infra_root_write", "path": "infra-root-write/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"},
+              {"name": "org_repo_admin", "path": "org-repo-admin/${{ github.repository_owner }}", "fallback_env": "ORG_REPO_ADMIN_TOKEN"}
+            ]
+          api_base_url: ${{ inputs.api_base_url }}
+
       - name: Preflight Checks
         id: preflight
         uses: ./pipelines-actions/.github/actions/pipelines-preflight-action
         with:
           PIPELINES_READ_TOKEN: ${{ secrets.PIPELINES_READ_TOKEN }}
-          INFRA_ROOT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).infra_root_write }}
-          ORG_REPO_ADMIN_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).org_repo_admin }}
+          INFRA_ROOT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').infra_root_write }}
+          ORG_REPO_ADMIN_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').org_repo_admin }}
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
           PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).propose_infra_change }}
@@ -197,7 +235,7 @@ jobs:
           PIPELINES_GRUNTWORK_READ_TOKEN_FALLBACK: ${{ secrets.PIPELINES_GRUNTWORK_READ_TOKEN }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN_FALLBACK: ${{ secrets.PIPELINES_CUSTOMER_ORG_READ_TOKEN }}
           INFRA_ROOT_WRITE_TOKEN_FALLBACK: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
-          ORG_REPO_ADMIN_TOKEN_FALLBACK: ${{ secrets.ORG_REPO_ADMIN_TOKEN }}
+          ORG_REPO_ADMIN_TOKEN_FALLBACK: ${{ steps.deploy_run.outputs.is_deploy_run == 'true' && secrets.ORG_REPO_ADMIN_TOKEN || '' }}
 
       - name: Pipelines Orchestrate
         id: orchestrate
@@ -206,11 +244,12 @@ jobs:
           API_BASE_URL: ${{ inputs.api_base_url }}
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
-          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).infra_root_write }}
+          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').infra_root_write || fromJson(steps.pipelines-tokens.outputs.tokens_json).propose_infra_change }}
           preflight_output_file: ${{ steps.preflight.outputs.preflight_output_file }}
 
     outputs:
       pipelines_jobs: ${{ steps.orchestrate.outputs.jobs }}
+      is_deploy_run: ${{ steps.deploy_run.outputs.is_deploy_run }}
 
   pipelines_execute:
     env:
@@ -253,8 +292,20 @@ jobs:
             [
               {"name": "gruntwork_read", "path": "pipelines-read/gruntwork-io", "fallback_env": "PIPELINES_GRUNTWORK_READ_TOKEN"},
               {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"},
-              {"name": "infra_root_write", "path": "infra-root-write/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"},
               {"name": "propose_infra_change", "path": "propose-infra-change/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
+            ]
+          api_base_url: ${{ inputs.api_base_url }}
+
+      - name: Fetch Pipeline Write Tokens
+        id: pipelines-write-tokens
+        if: needs.pipelines_orchestrate.outputs.is_deploy_run == 'true'
+        uses: ./pipelines-credentials
+        env:
+          INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
+        with:
+          token_requests: |
+            [
+              {"name": "infra_root_write", "path": "infra-root-write/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
             ]
           api_base_url: ${{ inputs.api_base_url }}
 
@@ -319,7 +370,7 @@ jobs:
         with:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
-          INFRA_ROOT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).infra_root_write }}
+          INFRA_ROOT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').infra_root_write }}
           job: ${{ toJson(matrix.jobs) }}
           account_names: ${{ matrix.jobs.AdditionalData.AccountNames }}
 
@@ -339,7 +390,7 @@ jobs:
         with:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
-          INFRA_ROOT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).infra_root_write }}
+          INFRA_ROOT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').infra_root_write }}
           baseline_path: ${{ steps.provision_new_account.outputs.baseline_path }}
           job: ${{ toJson(matrix.jobs) }}
           account_names: ${{ matrix.jobs.AdditionalData.AccountNames }}
