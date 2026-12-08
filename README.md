@@ -22,6 +22,8 @@ How it runs:
 
 - `terragrunt run --all ... -- init -upgrade -backend=false` runs for every selected unit (without `-upgrade` when `pipelines_lockfile_update_upgrade` is `false`).
 - `terragrunt run --all ... -- providers lock -platform=...` then runs only for units whose lock file lacks `h1:` hashes for some published platform (fewer `h1:` than `zh:` hashes). It is skipped when no lock file does.
+- Providers installed only from a filesystem or network mirror record `h1:` hashes but no `zh:` hashes. Those lock files are always treated as needing `providers lock`, which fetches from the provider's origin registry.
+- On Terraform, `init` records `h1:` hashes only for the platform it runs on, so expect `providers lock` to run for every unit on every run. OpenTofu >= 1.12 records them for every published platform, so it usually skips this step.
 - Only units that succeeded in every run they took part in are committed.
 - Failures in stack-generated units (under `.terragrunt-stack`) are reported as warnings and don't fail the run, because their lock files are never committed.
 - The Pipelines repository `ignore_list` setting is not applied; use `pipelines_lockfile_update_filter` to skip units.

@@ -113,7 +113,8 @@ jobs:
           IFS=$', \t\n' read -r -d '' -a entries <<< "$PLATFORMS_INPUT" || true
 
           platforms=""
-          for entry in "${entries[@]}"; do
+          # Empty arrays are expanded with ${a[@]+"${a[@]}"}: bash < 4.4 treats "${a[@]}" of one as unset under set -u.
+          for entry in ${entries[@]+"${entries[@]}"}; do
             [[ -n "$entry" ]] || continue
             if [[ ! "$entry" =~ ^[a-z0-9]+_[a-z0-9]+$ ]]; then
               echo "::error::Invalid platform '$entry' in the platforms input: expected <os>_<arch> in lowercase, e.g. linux_amd64."
@@ -354,6 +355,7 @@ jobs:
           errors_file="$RUNNER_TEMP/lockfile-update-run-errors.txt"
           needs_lock_file="$RUNNER_TEMP/lockfile-update-needs-lock-units.txt"
           lock_filters_file="$RUNNER_TEMP/lockfile-update-lock-filters.txt"
+          lock_requested_file="$RUNNER_TEMP/lockfile-update-lock-requested-units.txt"
           rm -f "$init_report" "$lock_report" "$lock_filters_file"
 
           # Empty arrays are expanded with ${a[@]+"${a[@]}"}: bash < 4.4 treats "${a[@]}" of one as unset under set -u.
@@ -400,12 +402,15 @@ jobs:
             echo "terragrunt run --all -- $1 ran no units (exit $2). Terragrunt stops before running any unit when one unit's terraform_version_constraint isn't met by the installed OpenTofu/Terraform; exclude such units with !path entries in pipelines_lockfile_update_filter. A filter that matches no units has the same effect."
           }
           # When the report is a readable empty array, collect_results writes no run error and sets
-          # report_was_empty=true: the caller writes one.
+          # report_was_empty=true: the caller writes one. When it isn't readable, collect_results writes
+          # a run error and sets report_readable=false.
           collect_results() {
             local label=$1 rc=$2 report=$3 succeeded_out=$4 count failed
+            report_readable=true
             report_was_empty=false
             : > "$succeeded_out"
             if [[ ! -s "$report" ]] || ! count=$(jq 'if type == "array" then length else error("not an array") end' "$report"); then
+              report_readable=false
               echo "terragrunt run --all -- $label exited $rc without a readable run report (see the job log)" >> "$errors_file"
             elif [[ "$count" == 0 ]]; then
               report_was_empty=true
@@ -483,13 +488,17 @@ jobs:
               lock_note="providers lock skipped: all lock files already record hashes for every published platform"
             fi
           elif [[ -n "$tg_version" ]] && version_ge "$tg_version" 1.0.0; then
-            # Each unit becomes a {./<unit>} filter, which Terragrunt reads literally as a path. The user's
-            # filter already selected the init run's units, and these are a subset of them.
+            # Each unit becomes a {./<unit>} filter. The braces mark a path expression, but Terragrunt still
+            # matches the path inside them as a glob, so a unit whose path contains { } * ? [ or a newline is
+            # not written: it gets a run error and, never lock-succeeded, is not committed. The user's
+            # filter already selected the init run's units, and these are a subset of them. lock_requested_file
+            # lists the units written as filters, in needs_lock_file's sorted order.
             : > "$lock_filters_file"
+            : > "$lock_requested_file"
             while IFS= read -r unit; do
               case "$unit" in
-                *[{}]* | *$'\n'*)
-                  echo "$unit needed providers lock, but its path can't be written as a Terragrunt filter" >> "$errors_file"
+                *[{}*?[]* | *$'\n'*)
+                  echo "$unit needed providers lock, but its path contains a character Terragrunt filters treat as glob or expression syntax ({ } * ? [), so it was not locked" >> "$errors_file"
                   continue
                   ;;
               esac
@@ -498,6 +507,7 @@ jobs:
               else
                 echo "{./$unit}" >> "$lock_filters_file"
               fi
+              printf '%s\n' "$unit" >> "$lock_requested_file"
               lock_units=$((lock_units + 1))
             done < "$needs_lock_file"
             lock_flags+=(--filters-file "$lock_filters_file")
@@ -507,6 +517,7 @@ jobs:
             fi
           else
             # --filters-file needs Terragrunt >= 1.0.0, and so does a user filter: lock every unit.
+            cp "$needs_lock_file" "$lock_requested_file"
             lock_units=$needs_lock_count
             lock_note="providers lock ran for all units: $lock_units unit(s) needed it, and --filters-file needs Terragrunt >= 1.0.0"
           fi
@@ -522,6 +533,11 @@ jobs:
             # This run only gets units that need it, so an empty report isn't a filter problem.
             if [[ "$report_was_empty" == true ]]; then
               ran_no_units "providers lock" "$lock_rc" >> "$errors_file"
+            elif [[ "$report_readable" == true ]]; then
+              # A requested unit the report lists neither as succeeded nor as failed is never committed; say so.
+              comm -23 "$lock_requested_file" "$lock_succeeded" | comm -23 - <(sort -u "$all_failed_file") | while IFS= read -r unit; do
+                echo "$unit needed providers lock, but the providers lock run reported it neither as succeeded nor as failed (excluded or missing), so its lock file was not committed."
+              done >> "$errors_file"
             fi
           fi
 
