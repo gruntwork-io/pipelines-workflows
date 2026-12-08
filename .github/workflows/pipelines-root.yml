@@ -189,6 +189,9 @@ jobs:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
           PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).pr_comment }}
+          # Preflight skips its INFRA_ROOT_WRITE_TOKEN check when this list contains infra_root_write,
+          # so that request name must not change. Delegated repos don't pass this list, because they
+          # request no token that Gruntwork withholds.
           PIPELINES_WITHHELD_TOKENS: ${{ steps.pipelines-tokens.outputs.withheld_tokens }}
           PIPELINES_PLAN_ENCRYPTION_KEY: ${{ secrets.PIPELINES_PLAN_ENCRYPTION_KEY }}
           # Raw customer-set fallback secrets, validated by preflight as warnings
