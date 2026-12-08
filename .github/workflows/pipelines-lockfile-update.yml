@@ -396,13 +396,19 @@ jobs:
 
           : > "$all_failed_file"
           : > "$errors_file"
+          ran_no_units() {
+            echo "terragrunt run --all -- $1 ran no units (exit $2). Terragrunt stops before running any unit when one unit's terraform_version_constraint isn't met by the installed OpenTofu/Terraform; exclude such units with !path entries in pipelines_lockfile_update_filter. A filter that matches no units has the same effect."
+          }
+          # When the report is a readable empty array, collect_results writes no run error and sets
+          # report_was_empty=true: the caller writes one.
           collect_results() {
             local label=$1 rc=$2 report=$3 succeeded_out=$4 count failed
+            report_was_empty=false
             : > "$succeeded_out"
             if [[ ! -s "$report" ]] || ! count=$(jq 'if type == "array" then length else error("not an array") end' "$report"); then
               echo "terragrunt run --all -- $label exited $rc without a readable run report (see the job log)" >> "$errors_file"
             elif [[ "$count" == 0 ]]; then
-              echo "terragrunt run --all -- $label ran no units (exit $rc). Terragrunt stops before running any unit when one unit's terraform_version_constraint isn't met by the installed OpenTofu/Terraform; exclude such units with !path entries in pipelines_lockfile_update_filter. A filter that matches no units has the same effect." >> "$errors_file"
+              report_was_empty=true
             else
               # Excluded units neither count as failed nor get committed.
               report_units "$report" '.Result == "succeeded"' > "$succeeded_out"
@@ -419,6 +425,28 @@ jobs:
           lock_succeeded="$RUNNER_TEMP/lockfile-update-lock-succeeded-units.txt"
           : > "$lock_succeeded"
           collect_results "${init_args[*]}" "$init_rc" "$init_report" "$init_succeeded"
+
+          # An empty init report means the filter matches no units, or a unit's terraform_version_constraint
+          # isn't met, which stops Terragrunt before it runs any unit. terragrunt find with the same filter
+          # tells them apart; stacks don't count as units.
+          if [[ "$report_was_empty" == true ]]; then
+            find_cmd=(terragrunt find --non-interactive --json ${filter_flags[@]+"${filter_flags[@]}"})
+            echo "::group::${find_cmd[*]}"
+            found_units=""
+            if find_out=$("${find_cmd[@]}"); then
+              found_units=$(jq 'if type == "array" then [.[] | select((.type // "unit") == "unit")] | length else error("not an array") end' <<< "$find_out") || found_units=""
+            fi
+            echo "::endgroup::"
+            if [[ ! "$found_units" =~ ^[0-9]+$ ]]; then
+              ran_no_units "${init_args[*]}" "$init_rc" >> "$errors_file"
+            elif (( found_units > 0 )); then
+              echo "terragrunt run --all -- ${init_args[*]} ran no units (exit $init_rc) although $found_units unit(s) match: most likely a unit's terraform_version_constraint isn't met by the installed OpenTofu/Terraform. Find the unit in the log line containing \"does not satisfy the constraint\" and exclude it with a !path entry in pipelines_lockfile_update_filter." >> "$errors_file"
+            elif [[ -n "$FILTERS" ]]; then
+              echo "the filter matched no units: $FILTERS. Check pipelines_lockfile_update_filter." >> "$errors_file"
+            else
+              echo "terragrunt found no units in the repository." >> "$errors_file"
+            fi
+          fi
 
           # zh: lists one hash per published platform, so a provider block with fewer h1: than zh: hashes (or no zh:) lacks h1: hashes for some platform.
           needs_lock() {
@@ -491,6 +519,10 @@ jobs:
             "${lock_cmd[@]}" || lock_rc=$?
             echo "::endgroup::"
             collect_results "providers lock" "$lock_rc" "$lock_report" "$lock_succeeded"
+            # This run only gets units that need it, so an empty report isn't a filter problem.
+            if [[ "$report_was_empty" == true ]]; then
+              ran_no_units "providers lock" "$lock_rc" >> "$errors_file"
+            fi
           fi
 
           # A unit's lock file is committed if the unit succeeded in init, failed in no run, and, if it

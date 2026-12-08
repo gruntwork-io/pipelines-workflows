@@ -46,7 +46,6 @@ on:
     - cron: "0 6 * * 1"
 permissions:
   id-token: write
-  contents: read
 jobs:
   GruntworkPipelines:
     uses: gruntwork-io/pipelines-workflows/.github/workflows/pipelines-lockfile-update.yml@v4
