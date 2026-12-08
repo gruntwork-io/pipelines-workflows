@@ -121,11 +121,13 @@ jobs:
         env:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ secrets.PIPELINES_GRUNTWORK_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ secrets.PIPELINES_CUSTOMER_ORG_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
+          INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
         with:
           token_requests: |
             [
               {"name": "gruntwork_read", "path": "pipelines-read/gruntwork-io", "fallback_env": "PIPELINES_GRUNTWORK_READ_TOKEN"},
-              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"}
+              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"},
+              {"name": "pr_comment", "path": "pr-comment/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
             ]
           api_base_url: ${{ inputs.api_base_url }}
 
@@ -174,10 +176,11 @@ jobs:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
 
-      # Must match the deploy run definition Gruntwork's token service uses to gate the write
-      # scopes, and the one the Pipelines CLI preflight checks use.
+      # Must match how Gruntwork's token service decides a deploy run when it gates the write scopes:
+      # event push, workflow_dispatch, schedule or repository_dispatch, and ref refs/heads/<deploy branch>.
       - name: Determine if this is a deploy run
         id: deploy_run
+        if: contains(fromJson('["push", "workflow_dispatch", "schedule", "repository_dispatch"]'), github.event_name)
         working-directory: ./infra-live-repo
         shell: bash
         env:
@@ -200,6 +203,8 @@ jobs:
           echo "Deploy branch: $deploy_branch_name, event: $EVENT_NAME, ref: $REF, deploy run: $is_deploy_run"
           echo "is_deploy_run=$is_deploy_run" >> "$GITHUB_OUTPUT"
 
+      # A second token request: whether this is a deploy run depends on the deploy branch in the
+      # Pipelines config, which can only be read with the tokens fetched above.
       - name: Fetch Pipeline Write Tokens
         id: pipelines-write-tokens
         if: steps.deploy_run.outputs.is_deploy_run == 'true'
@@ -216,19 +221,6 @@ jobs:
             ]
           api_base_url: ${{ inputs.api_base_url }}
 
-      - name: Fetch Pipeline Comment Token
-        id: pipelines-comment-token
-        if: steps.deploy_run.outputs.is_deploy_run != 'true'
-        uses: ./pipelines-credentials
-        env:
-          INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
-        with:
-          token_requests: |
-            [
-              {"name": "pr_comment", "path": "pr-comment/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
-            ]
-          api_base_url: ${{ inputs.api_base_url }}
-
       - name: Preflight Checks
         id: preflight
         uses: ./pipelines-actions/.github/actions/pipelines-preflight-action
@@ -238,7 +230,7 @@ jobs:
           ORG_REPO_ADMIN_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').org_repo_admin }}
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
-          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').propose_infra_change || fromJson(steps.pipelines-comment-token.outputs.tokens_json || '{}').pr_comment }}
+          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').propose_infra_change || fromJson(steps.pipelines-tokens.outputs.tokens_json).pr_comment }}
           PIPELINES_PLAN_ENCRYPTION_KEY: ${{ secrets.PIPELINES_PLAN_ENCRYPTION_KEY }}
           # Raw customer-set fallback secrets, validated by preflight as warnings
           # so an expired fallback is surfaced proactively rather than only when the
@@ -247,7 +239,7 @@ jobs:
           PIPELINES_GRUNTWORK_READ_TOKEN_FALLBACK: ${{ secrets.PIPELINES_GRUNTWORK_READ_TOKEN }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN_FALLBACK: ${{ secrets.PIPELINES_CUSTOMER_ORG_READ_TOKEN }}
           INFRA_ROOT_WRITE_TOKEN_FALLBACK: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
-          ORG_REPO_ADMIN_TOKEN_FALLBACK: ${{ steps.deploy_run.outputs.is_deploy_run == 'true' && secrets.ORG_REPO_ADMIN_TOKEN || '' }}
+          ORG_REPO_ADMIN_TOKEN_FALLBACK: ${{ secrets.ORG_REPO_ADMIN_TOKEN }}
 
       - name: Pipelines Orchestrate
         id: orchestrate
@@ -256,12 +248,12 @@ jobs:
           API_BASE_URL: ${{ inputs.api_base_url }}
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
-          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').infra_root_write || fromJson(steps.pipelines-comment-token.outputs.tokens_json || '{}').pr_comment }}
+          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').infra_root_write || fromJson(steps.pipelines-tokens.outputs.tokens_json).pr_comment }}
           preflight_output_file: ${{ steps.preflight.outputs.preflight_output_file }}
 
     outputs:
       pipelines_jobs: ${{ steps.orchestrate.outputs.jobs }}
-      is_deploy_run: ${{ steps.deploy_run.outputs.is_deploy_run }}
+      is_deploy_run: ${{ steps.deploy_run.outputs.is_deploy_run || 'false' }}
 
   pipelines_execute:
     env:
@@ -298,38 +290,14 @@ jobs:
         env:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ secrets.PIPELINES_GRUNTWORK_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ secrets.PIPELINES_CUSTOMER_ORG_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
+          INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
         with:
+          # infra_root_write only on deploy runs. pull_request_token: propose-infra-change on deploy runs, comment-only pr-comment on other runs.
           token_requests: |
             [
               {"name": "gruntwork_read", "path": "pipelines-read/gruntwork-io", "fallback_env": "PIPELINES_GRUNTWORK_READ_TOKEN"},
-              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"}
-            ]
-          api_base_url: ${{ inputs.api_base_url }}
-
-      - name: Fetch Pipeline Write Tokens
-        id: pipelines-write-tokens
-        if: needs.pipelines_orchestrate.outputs.is_deploy_run == 'true'
-        uses: ./pipelines-credentials
-        env:
-          INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
-        with:
-          token_requests: |
-            [
-              {"name": "propose_infra_change", "path": "propose-infra-change/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"},
-              {"name": "infra_root_write", "path": "infra-root-write/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
-            ]
-          api_base_url: ${{ inputs.api_base_url }}
-
-      - name: Fetch Pipeline Comment Token
-        id: pipelines-comment-token
-        if: needs.pipelines_orchestrate.outputs.is_deploy_run != 'true'
-        uses: ./pipelines-credentials
-        env:
-          INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
-        with:
-          token_requests: |
-            [
-              {"name": "pr_comment", "path": "pr-comment/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
+              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"}${{ needs.pipelines_orchestrate.outputs.is_deploy_run == 'true' && format(',{{"name": "infra_root_write", "path": "infra-root-write/{0}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}}', github.repository_owner) || '' }},
+              {"name": "pull_request_token", "path": "${{ needs.pipelines_orchestrate.outputs.is_deploy_run == 'true' && 'propose-infra-change' || 'pr-comment' }}/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
             ]
           api_base_url: ${{ inputs.api_base_url }}
 
@@ -394,7 +362,7 @@ jobs:
         with:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
-          INFRA_ROOT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').infra_root_write }}
+          INFRA_ROOT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).infra_root_write }}
           job: ${{ toJson(matrix.jobs) }}
           account_names: ${{ matrix.jobs.AdditionalData.AccountNames }}
 
@@ -404,7 +372,7 @@ jobs:
         uses: ./pipelines-actions/.github/actions/pipelines-provision-account-action
         with:
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
-          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').propose_infra_change || fromJson(steps.pipelines-comment-token.outputs.tokens_json || '{}').pr_comment }}
+          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).pull_request_token }}
           job: ${{ toJson(matrix.jobs) }}
           workflow_job_name: ${{ env.JOB_NAME }}
 
@@ -414,7 +382,7 @@ jobs:
         with:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
-          INFRA_ROOT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').infra_root_write }}
+          INFRA_ROOT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).infra_root_write }}
           baseline_path: ${{ steps.provision_new_account.outputs.baseline_path }}
           job: ${{ toJson(matrix.jobs) }}
           account_names: ${{ matrix.jobs.AdditionalData.AccountNames }}
@@ -424,13 +392,13 @@ jobs:
         if: ${{ matrix.jobs.ChangeType == 'AccountsRequested' && contains(matrix.jobs.Action.Command , 'apply')}}
         uses: ./pipelines-actions/.github/actions/pipelines-commit-author
         with:
-          GH_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').propose_infra_change }}
+          GH_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).pull_request_token }}
 
       - name: "[ProvisionAccount]: Create New Account Pull Request Action"
         if: ${{ matrix.jobs.ChangeType == 'AccountsRequested' && contains(matrix.jobs.Action.Command , 'apply')}}
         shell: bash
         env:
-          GH_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').propose_infra_change }}
+          GH_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).pull_request_token }}
           JOB: ${{ toJson(matrix.jobs) }}
           AUTHOR_NAME: ${{ steps.commit-author.outputs.name }}
           AUTHOR_EMAIL: ${{ steps.commit-author.outputs.email }}
@@ -458,7 +426,7 @@ jobs:
         uses: ./pipelines-actions/.github/actions/pipelines-baseline-account-action
         with:
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
-          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').propose_infra_change || fromJson(steps.pipelines-comment-token.outputs.tokens_json || '{}').pr_comment }}
+          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).pull_request_token }}
           job: ${{ toJson(matrix.jobs) }}
           workflow_job_name: ${{ env.JOB_NAME }}
 
@@ -487,7 +455,7 @@ jobs:
         if: always() && (matrix.jobs.ChangeType != 'AccountsRequested') && (matrix.jobs.ChangeType != 'AccountsAdded')
         uses: ./pipelines-actions/.github/actions/pipelines-comment-job-update
         with:
-          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').propose_infra_change || fromJson(steps.pipelines-comment-token.outputs.tokens_json || '{}').pr_comment }}
+          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).pull_request_token }}
           PIPELINES_PLAN_ENCRYPTION_KEY: ${{ secrets.PIPELINES_PLAN_ENCRYPTION_KEY }}
           step_name: ${{ matrix.jobs.ChangeType }}
           step_working_directory: ${{ matrix.jobs.WorkingDirectory }}
@@ -541,37 +509,14 @@ jobs:
         env:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ secrets.PIPELINES_GRUNTWORK_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ secrets.PIPELINES_CUSTOMER_ORG_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
+          INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
         with:
+          # pull_request_token: propose-infra-change on deploy runs, comment-only pr-comment on other runs.
           token_requests: |
             [
               {"name": "gruntwork_read", "path": "pipelines-read/gruntwork-io", "fallback_env": "PIPELINES_GRUNTWORK_READ_TOKEN"},
-              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"}
-            ]
-          api_base_url: ${{ inputs.api_base_url }}
-
-      - name: Fetch Pipeline Write Tokens
-        id: pipelines-write-tokens
-        if: needs.pipelines_orchestrate.outputs.is_deploy_run == 'true'
-        uses: ./pipelines-credentials
-        env:
-          INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
-        with:
-          token_requests: |
-            [
-              {"name": "propose_infra_change", "path": "propose-infra-change/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
-            ]
-          api_base_url: ${{ inputs.api_base_url }}
-
-      - name: Fetch Pipeline Comment Token
-        id: pipelines-comment-token
-        if: needs.pipelines_orchestrate.outputs.is_deploy_run != 'true'
-        uses: ./pipelines-credentials
-        env:
-          INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
-        with:
-          token_requests: |
-            [
-              {"name": "pr_comment", "path": "pr-comment/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
+              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"},
+              {"name": "pull_request_token", "path": "${{ needs.pipelines_orchestrate.outputs.is_deploy_run == 'true' && 'propose-infra-change' || 'pr-comment' }}/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
             ]
           api_base_url: ${{ inputs.api_base_url }}
 
@@ -644,7 +589,7 @@ jobs:
         uses: ./pipelines-actions/.github/actions/pipelines-baseline-child-account-action
         with:
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
-          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').propose_infra_change || fromJson(steps.pipelines-comment-token.outputs.tokens_json || '{}').pr_comment }}
+          PR_COMMENT_WRITE_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).pull_request_token }}
           account_name: ${{ matrix.jobs.Name }}
           job: ${{ toJson(fromJson(needs.pipelines_orchestrate.outputs.pipelines_jobs)[0]) }}
           workflow_job_name: ${{ env.JOB_NAME }}
@@ -838,37 +783,14 @@ jobs:
         env:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ secrets.PIPELINES_GRUNTWORK_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ secrets.PIPELINES_CUSTOMER_ORG_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
+          INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
         with:
+          # pull_request_token: propose-infra-change on deploy runs, comment-only pr-comment on other runs.
           token_requests: |
             [
               {"name": "gruntwork_read", "path": "pipelines-read/gruntwork-io", "fallback_env": "PIPELINES_GRUNTWORK_READ_TOKEN"},
-              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"}
-            ]
-          api_base_url: ${{ inputs.api_base_url }}
-
-      - name: Fetch Pipeline Write Tokens
-        id: pipelines-write-tokens
-        if: needs.pipelines_orchestrate.outputs.is_deploy_run == 'true'
-        uses: ./pipelines-credentials
-        env:
-          INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
-        with:
-          token_requests: |
-            [
-              {"name": "propose_infra_change", "path": "propose-infra-change/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
-            ]
-          api_base_url: ${{ inputs.api_base_url }}
-
-      - name: Fetch Pipeline Comment Token
-        id: pipelines-comment-token
-        if: needs.pipelines_orchestrate.outputs.is_deploy_run != 'true'
-        uses: ./pipelines-credentials
-        env:
-          INFRA_ROOT_WRITE_TOKEN: ${{ secrets.INFRA_ROOT_WRITE_TOKEN }}
-        with:
-          token_requests: |
-            [
-              {"name": "pr_comment", "path": "pr-comment/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
+              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"},
+              {"name": "pull_request_token", "path": "${{ needs.pipelines_orchestrate.outputs.is_deploy_run == 'true' && 'propose-infra-change' || 'pr-comment' }}/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
             ]
           api_base_url: ${{ inputs.api_base_url }}
 
@@ -936,8 +858,8 @@ jobs:
         working-directory: ./infra-live-repo
         env:
           API_BASE_URL: ${{ inputs.api_base_url }}
-          GH_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').propose_infra_change || fromJson(steps.pipelines-comment-token.outputs.tokens_json || '{}').pr_comment }}
-          GH_ARTIFACT_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json || '{}').propose_infra_change || fromJson(steps.pipelines-comment-token.outputs.tokens_json || '{}').pr_comment }}
+          GH_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).pull_request_token }}
+          GH_ARTIFACT_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).pull_request_token }}
           AFTER_HOOKS_OUTPUT_FILE: ${{ steps.hooks_after.outputs.output_file }}
           AFTER_HOOKS_OUTCOME: ${{ steps.hooks_after.outcome }}
           ERROR_HOOKS_OUTPUT_FILE: ${{ steps.hooks_error.outputs.output_file }}

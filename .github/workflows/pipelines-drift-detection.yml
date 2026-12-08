@@ -101,11 +101,16 @@ jobs:
         env:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ secrets.PIPELINES_GRUNTWORK_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ secrets.PIPELINES_CUSTOMER_ORG_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
+          PR_CREATE_TOKEN: ${{ secrets.PR_CREATE_TOKEN }}
         with:
+          # propose_infra_change is requested here only to fail fast: if Gruntwork's token service won't issue a write
+          # token to this run, the job fails (or uses the fallback secret) before the drift matrix runs.
+          # consolidate_jobs fetches its own token, since one fetched now could expire during a long run.
           token_requests: |
             [
               {"name": "gruntwork_read", "path": "pipelines-read/gruntwork-io", "fallback_env": "PIPELINES_GRUNTWORK_READ_TOKEN"},
-              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"}
+              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"},
+              {"name": "propose_infra_change", "path": "propose-infra-change/${{ github.repository_owner }}", "fallback_env": "PR_CREATE_TOKEN"}
             ]
           api_base_url: ${{ inputs.api_base_url }}
 
@@ -287,11 +292,13 @@ jobs:
         env:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ secrets.PIPELINES_GRUNTWORK_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ secrets.PIPELINES_CUSTOMER_ORG_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
+          PR_CREATE_TOKEN: ${{ secrets.PR_CREATE_TOKEN }}
         with:
           token_requests: |
             [
               {"name": "gruntwork_read", "path": "pipelines-read/gruntwork-io", "fallback_env": "PIPELINES_GRUNTWORK_READ_TOKEN"},
-              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"}
+              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"},
+              {"name": "propose_infra_change", "path": "propose-infra-change/${{ github.repository_owner }}", "fallback_env": "PR_CREATE_TOKEN"}
             ]
           api_base_url: ${{ inputs.api_base_url }}
 
@@ -318,60 +325,11 @@ jobs:
           version: ${{ env.PIPELINES_CLI_VERSION }}
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
 
-      # Must match the deploy run definition Gruntwork's token service uses to gate the write
-      # scopes, and the one the Pipelines CLI preflight checks use.
-      - name: Determine if this is a deploy run
-        id: deploy_run
-        working-directory: ./infra-live-repo
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-        run: |
-          if ! deploy_branch_name=$(pipelines config repository | jq -r '.Repository.DeployBranchName'); then
-            echo "::warning::Could not read the deploy branch from the Pipelines config. Treating this run as a non-deploy run."
-            deploy_branch_name=""
-          fi
-          is_deploy_run=false
-          case "$EVENT_NAME" in
-            push | workflow_dispatch | schedule | repository_dispatch)
-              if [[ "$REF" == "refs/heads/$deploy_branch_name" ]]; then
-                is_deploy_run=true
-              fi
-              ;;
-          esac
-          echo "Deploy branch: $deploy_branch_name, event: $EVENT_NAME, ref: $REF, deploy run: $is_deploy_run"
-          echo "deploy_branch_name=$deploy_branch_name" >> "$GITHUB_OUTPUT"
-          echo "is_deploy_run=$is_deploy_run" >> "$GITHUB_OUTPUT"
-
-      - name: Require a deploy run
-        if: steps.deploy_run.outputs.is_deploy_run != 'true'
-        shell: bash
-        env:
-          DEPLOY_BRANCH_NAME: ${{ steps.deploy_run.outputs.deploy_branch_name }}
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-        run: |
-          echo "::error::Drift detection opens a pull request, so it must run as a push, workflow_dispatch, schedule or repository_dispatch run on the deploy branch '$DEPLOY_BRANCH_NAME'. This run has event '$EVENT_NAME' and ref '$REF'."
-          exit 1
-
-      - name: Fetch Pipeline Write Tokens
-        id: pipelines-write-tokens
-        uses: ./pipelines-credentials
-        env:
-          PR_CREATE_TOKEN: ${{ secrets.PR_CREATE_TOKEN }}
-        with:
-          token_requests: |
-            [
-              {"name": "propose_infra_change", "path": "propose-infra-change/${{ github.repository_owner }}", "fallback_env": "PR_CREATE_TOKEN"}
-            ]
-          api_base_url: ${{ inputs.api_base_url }}
-
       - name: Resolve Commit Author
         id: commit-author
         uses: ./pipelines-actions/.github/actions/pipelines-commit-author
         with:
-          GH_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json).propose_infra_change }}
+          GH_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).propose_infra_change }}
 
       - name: "Consolidate Jobs"
         id: consolidate-jobs
@@ -381,7 +339,7 @@ jobs:
           AUTHOR_NAME: ${{ steps.commit-author.outputs.name }}
           DRIFT_DETECTION_BRANCH: ${{ inputs.pipelines_drift_detection_branch || 'drift-detection' }}
           DRIFT_DETECTION_FILTER: ${{ inputs.pipelines_drift_detection_filter }}
-          GH_TOKEN: ${{ fromJson(steps.pipelines-write-tokens.outputs.tokens_json).propose_infra_change }}
+          GH_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).propose_infra_change }}
         run: |
           pipelines drift-detection consolidate-jobs \
             --working-directory "./infra-live-repo" \
