@@ -379,6 +379,7 @@ jobs:
           LOCKFILE_BRANCH: ${{ steps.inputs.outputs.branch }}
           BASE_REF: ${{ steps.inputs.outputs.base_ref }}
           PLATFORMS: ${{ steps.inputs.outputs.platforms }}
+          FILTERS: ${{ steps.inputs.outputs.filters }}
         run: |
           set -euo pipefail
           echo "::add-mask::$GH_TOKEN"
@@ -461,7 +462,19 @@ jobs:
           body_file="$RUNNER_TEMP/lockfile-update-pr-body.md"
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           {
-            echo "This pull request regenerates the provider lock files (\`.terraform.lock.hcl\`) for every Terragrunt unit in this repository."
+            if [[ -n "$FILTERS" ]]; then
+              echo "This pull request regenerates the provider lock files (\`.terraform.lock.hcl\`) for the Terragrunt units selected by the filter."
+              echo
+              echo "Filter:"
+              echo
+              # read -a splits on whitespace without glob-expanding the entries.
+              read -r -a filter_entries <<< "$FILTERS"
+              for entry in "${filter_entries[@]}"; do
+                echo "- \`$entry\`"
+              done
+            else
+              echo "This pull request regenerates the provider lock files (\`.terraform.lock.hcl\`) for every Terragrunt unit in this repository."
+            fi
             echo
             echo "Platforms:"
             echo
@@ -492,10 +505,11 @@ jobs:
             fi
           } > "$body_file"
 
-          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$LOCKFILE_BRANCH" --state open --json number,url --jq '.[0].url // empty')
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$LOCKFILE_BRANCH" --state open --json number,url --jq '.[0] | select(.) | "\(.number) \(.url)"')
           if [[ -n "$existing" ]]; then
-            gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
-            pr_url="$existing"
+            read -r pr_number pr_url <<< "$existing"
+            # gh api, not gh pr edit: older gh's pr edit fails on the Projects (classic) deprecation.
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr_number" -F "body=@$body_file" > /dev/null
           else
             pr_url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_REF" --head "$LOCKFILE_BRANCH" --title "Update provider lock files" --body-file "$body_file")
           fi
