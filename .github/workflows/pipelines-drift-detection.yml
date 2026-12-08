@@ -103,7 +103,7 @@ jobs:
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ secrets.PIPELINES_CUSTOMER_ORG_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
           PR_CREATE_TOKEN: ${{ secrets.PR_CREATE_TOKEN }}
         with:
-          # The token isn't used here; consolidate_jobs fetches its own to open the drift pull request.
+          # propose_infra_change isn't used in this job; consolidate_jobs fetches its own to open the drift pull request.
           # Asking for it now means a run that can't get one fails before the drift plans run.
           token_requests: |
             [
