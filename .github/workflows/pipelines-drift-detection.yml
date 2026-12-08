@@ -104,7 +104,7 @@ jobs:
           PR_CREATE_TOKEN: ${{ secrets.PR_CREATE_TOKEN }}
         with:
           # propose_infra_change isn't used in this job; consolidate_jobs fetches its own to open the drift pull request.
-          # Asking for it now means a run that can't get one fails before the drift plans run.
+          # We ask for it now so we fail early if it's unavailable, rather than failing after an expensive drift run is nearly complete.
           token_requests: |
             [
               {"name": "gruntwork_read", "path": "pipelines-read/gruntwork-io", "fallback_env": "PIPELINES_GRUNTWORK_READ_TOKEN"},
