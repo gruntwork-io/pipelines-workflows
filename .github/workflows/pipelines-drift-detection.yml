@@ -114,9 +114,9 @@ jobs:
           api_base_url: ${{ inputs.api_base_url }}
 
       - name: Fail if propose_infra_change is withheld
-        if: fromJson(steps.pipelines-tokens.outputs.withheld_tokens || '{}').propose_infra_change
+        if: fromJson(steps.pipelines-tokens.outputs.withheld_scopes || '{}')['propose-infra-change']
         env:
-          WITHHELD_MESSAGE: ${{ fromJson(steps.pipelines-tokens.outputs.withheld_tokens || '{}').propose_infra_change }}
+          WITHHELD_MESSAGE: ${{ fromJson(steps.pipelines-tokens.outputs.withheld_scopes || '{}')['propose-infra-change'] }}
         run: |
           echo "::error::Drift detection opens a pull request, so it needs propose_infra_change. Gruntwork withheld it from this run: $WITHHELD_MESSAGE"
           exit 1
