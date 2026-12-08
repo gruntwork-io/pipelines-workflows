@@ -296,7 +296,8 @@ jobs:
           token_requests: |
             [
               {"name": "gruntwork_read", "path": "pipelines-read/gruntwork-io", "fallback_env": "PIPELINES_GRUNTWORK_READ_TOKEN"},
-              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"}${{ needs.pipelines_orchestrate.outputs.is_deploy_run == 'true' && format(',{{"name": "infra_root_write", "path": "infra-root-write/{0}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}}', github.repository_owner) || '' }},
+              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"},
+              ${{ needs.pipelines_orchestrate.outputs.is_deploy_run == 'true' && format('{{"name": "infra_root_write", "path": "infra-root-write/{0}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}},', github.repository_owner) || '' }}
               {"name": "pull_request_token", "path": "${{ needs.pipelines_orchestrate.outputs.is_deploy_run == 'true' && 'propose-infra-change' || 'pr-comment' }}/${{ github.repository_owner }}", "fallback_env": "INFRA_ROOT_WRITE_TOKEN"}
             ]
           api_base_url: ${{ inputs.api_base_url }}
