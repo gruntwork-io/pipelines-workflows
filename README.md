@@ -14,6 +14,31 @@ This workflow handles the CI/CD for deploying updates to infrastructure managed 
 
 This workflow handles the CI/CD for deploying updates to infrastructure managed by all the other repositories vended as part of DevOps Foundations.
 
+### [pipelines-lockfile-update.yml](./.github/workflows/pipelines-lockfile-update.yml)
+
+This workflow regenerates the `.terraform.lock.hcl` file of every Terragrunt unit in the repository with `terragrunt run --all ... providers lock`, recording provider hashes for each requested platform. It runs without cloud credentials and opens or updates a pull request against the branch it ran on. Only lock files are staged, so files Terragrunt generates in unit directories are never committed. If any unit can't be locked, the pull request still contains the lock files that were updated, and the run fails with a list of the units that failed.
+
+Inputs:
+
+- `platforms` (default `"darwin_arm64,linux_amd64"`): comma- or whitespace-separated list of OpenTofu/Terraform platforms; each entry is passed as `-platform=<entry>`.
+- `pipelines_lockfile_update_branch` (default `"lockfile-update"`): the branch the lock file commit is pushed to.
+
+```yaml
+name: Lockfile Update
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+jobs:
+  GruntworkPipelines:
+    uses: gruntwork-io/pipelines-workflows/.github/workflows/pipelines-lockfile-update.yml@v4
+    secrets:
+      PIPELINES_READ_TOKEN: ${{ secrets.PIPELINES_READ_TOKEN }}
+      PR_CREATE_TOKEN: ${{ secrets.PR_CREATE_TOKEN }}
+    with:
+      platforms: "darwin_arm64,linux_amd64"
+```
+
 ## Customization
 
 Ask Gruntwork Support for guidance on this if you have a subscription.
