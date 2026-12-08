@@ -304,12 +304,13 @@ jobs:
 
           init_report="$RUNNER_TEMP/lockfile-update-init-report.json"
           lock_report="$RUNNER_TEMP/lockfile-update-lock-report.json"
+          succeeded_file="$RUNNER_TEMP/lockfile-update-succeeded-units.txt"
           failed_file="$RUNNER_TEMP/lockfile-update-failed-units.txt"
           errors_file="$RUNNER_TEMP/lockfile-update-run-errors.txt"
           rm -f "$init_report" "$lock_report"
 
           init_cmd=(terragrunt run --all "${common_flags[@]}" --report-file "$init_report" -- init -backend=false)
-          lock_cmd=(terragrunt run --all "${common_flags[@]}" --no-auto-init --provider-cache --report-file "$lock_report" -- providers lock "${platform_flags[@]}")
+          lock_cmd=(terragrunt run --all "${common_flags[@]}" --no-auto-init --report-file "$lock_report" -- providers lock "${platform_flags[@]}")
 
           echo "::group::${init_cmd[*]}"
           init_rc=0
@@ -321,8 +322,9 @@ jobs:
           "${lock_cmd[@]}" || lock_rc=$?
           echo "::endgroup::"
 
-          # Failed unit paths go to failed_file, relative to the repo root (the Open pull request
-          # step keeps their lock files out of the commit); other run errors go to errors_file.
+          # Unit paths go to succeeded_file and failed_file, relative to the repo root (the Open pull
+          # request step commits only the lock files of units that succeeded in both runs); other run
+          # errors go to errors_file.
           normalize_unit() {
             local unit=$1 root
             for root in "$PWD" "$(pwd -P)"; do
@@ -339,30 +341,50 @@ jobs:
             printf '%s\n' "${unit:-.}"
           }
 
-          : > "$failed_file"
-          : > "$errors_file"
-          collect_failures() {
-            local label=$1 rc=$2 report=$3 units unit
-            if [[ -s "$report" ]] && units=$(jq -r '.[] | select(.Result == "failed" or .Result == "early exit") | .Name' "$report"); then
-              if [[ -n "$units" ]]; then
-                while IFS= read -r unit; do
-                  normalize_unit "$unit" >> "$failed_file"
-                done <<< "$units"
-              elif (( rc != 0 )); then
-                echo "terragrunt run --all -- $label exited $rc but its run report lists no failed units (see the job log)" >> "$errors_file"
-              fi
-            elif (( rc != 0 )); then
-              echo "terragrunt run --all -- $label exited $rc without a readable run report (see the job log)" >> "$errors_file"
+          # Prints the normalized Name of each row of report $1 that matches the jq condition $2, sorted.
+          report_units() {
+            local units unit
+            units=$(jq -r ".[] | select($2) | .Name" "$1")
+            if [[ -n "$units" ]]; then
+              while IFS= read -r unit; do
+                normalize_unit "$unit"
+              done <<< "$units" | sort -u
             fi
           }
 
-          collect_failures "init -backend=false" "$init_rc" "$init_report"
-          collect_failures "providers lock" "$lock_rc" "$lock_report"
+          : > "$failed_file"
+          : > "$errors_file"
+          collect_results() {
+            local label=$1 rc=$2 report=$3 succeeded_out=$4 count failed
+            : > "$succeeded_out"
+            if [[ ! -s "$report" ]] || ! count=$(jq 'if type == "array" then length else error("not an array") end' "$report"); then
+              echo "terragrunt run --all -- $label exited $rc without a readable run report (see the job log)" >> "$errors_file"
+            elif [[ "$count" == 0 ]]; then
+              echo "terragrunt run --all -- $label ran no units (exit $rc). Terragrunt stops before running any unit when one unit's terraform_version_constraint isn't met by the installed OpenTofu/Terraform; exclude such units with !path entries in pipelines_lockfile_update_filter. A filter that matches no units has the same effect." >> "$errors_file"
+            else
+              # Excluded units neither count as failed nor get committed.
+              report_units "$report" '.Result == "succeeded"' > "$succeeded_out"
+              failed=$(report_units "$report" '.Result != "succeeded" and .Result != "excluded"')
+              if [[ -n "$failed" ]]; then
+                printf '%s\n' "$failed" >> "$failed_file"
+              elif (( rc != 0 )); then
+                echo "terragrunt run --all -- $label exited $rc but its run report lists no failed units (see the job log)" >> "$errors_file"
+              fi
+            fi
+          }
+
+          init_succeeded="$RUNNER_TEMP/lockfile-update-init-succeeded-units.txt"
+          lock_succeeded="$RUNNER_TEMP/lockfile-update-lock-succeeded-units.txt"
+          collect_results "init -backend=false" "$init_rc" "$init_report" "$init_succeeded"
+          collect_results "providers lock" "$lock_rc" "$lock_report" "$lock_succeeded"
+          comm -12 "$init_succeeded" "$lock_succeeded" > "$succeeded_file"
           sort -u -o "$failed_file" "$failed_file"
+          succeeded_count=$(grep -c . "$succeeded_file" || true)
           failed_count=$(grep -c . "$failed_file" || true)
           run_error_count=$(grep -c . "$errors_file" || true)
 
           {
+            echo "succeeded_count=$succeeded_count"
             echo "failed_count=$failed_count"
             echo "run_error_count=$run_error_count"
             echo "terragrunt_version=${tg_version:-unknown}"
@@ -386,29 +408,57 @@ jobs:
 
           # Stage only lock files: units without a terraform.source get generated files
           # (provider.tf, backend.tf, ...) written into the unit directory, and those must
-          # never be committed. git add fails on a pathspec that matches nothing, hence the check.
-          lockfiles=(':(glob)**/.terraform.lock.hcl' ':(exclude,glob)**/.terragrunt-cache/**' ':(exclude,glob)**/.terragrunt-stack/**')
-          # A unit whose init fails can still leave a partial lock file: keep failed units' lock files out.
-          # git add fails on an exclude pathspec that names an ignored path, so skip those: the
-          # glob above never stages ignored files anyway.
+          # never be committed. Only units that succeeded in both runs are committed: a unit
+          # that fails or exits early in either run can still leave a partial lock file.
+          succeeded_file="$RUNNER_TEMP/lockfile-update-succeeded-units.txt"
           failed_file="$RUNNER_TEMP/lockfile-update-failed-units.txt"
           errors_file="$RUNNER_TEMP/lockfile-update-run-errors.txt"
+          lockfiles=()
           while IFS= read -r unit; do
             [[ -n "$unit" ]] || continue
+            # Lock files in generated directories are never committed.
+            case "/$unit/" in
+              */.terragrunt-stack/* | */.terragrunt-cache/*) continue ;;
+            esac
             lockfile="$unit/.terraform.lock.hcl"
             if [[ "$unit" == "." ]]; then
               lockfile=".terraform.lock.hcl"
             fi
-            if ! git check-ignore -q -- "$lockfile"; then
-              lockfiles+=(":(exclude,literal)$lockfile")
+            if [[ -f "$lockfile" ]]; then
+              lockfiles+=("$lockfile")
             fi
-          done < "$failed_file"
-          if [[ -n "$(git ls-files --cached --others --exclude-standard -- "${lockfiles[@]}")" ]]; then
-            git add -- "${lockfiles[@]}"
+          done < "$succeeded_file"
+
+          # Never force-add: stage the lock files .gitignore doesn't keep out and warn about the rest.
+          # git check-ignore prints the ignored paths (never tracked ones) and exits 1 when none is.
+          # :(literal) keeps glob characters in a unit's path from matching other files.
+          ignored=""
+          if (( ${#lockfiles[@]} > 0 )); then
+            check_rc=0
+            ignored=$(printf '%s\0' "${lockfiles[@]}" | git check-ignore -z --stdin | tr '\0' '\n') || check_rc=$?
+            if (( check_rc > 1 )); then
+              exit "$check_rc"
+            fi
+            specs=()
+            for lockfile in "${lockfiles[@]}"; do
+              if [[ $'\n'"$ignored"$'\n' != *$'\n'"$lockfile"$'\n'* ]]; then
+                specs+=(":(literal)$lockfile")
+              fi
+            done
+            if (( ${#specs[@]} > 0 )); then
+              # git add fails on a tracked file in an ignored directory even though it stages it, and
+              # git add -u fails on an untracked file: add the untracked lock files, then the rest with -u.
+              new_specs=()
+              while IFS= read -r -d '' lockfile; do
+                new_specs+=(":(literal)$lockfile")
+              done < <(git ls-files -z --others -- "${specs[@]}")
+              if (( ${#new_specs[@]} > 0 )); then
+                git add -- "${new_specs[@]}"
+              fi
+              git add -u -- "${specs[@]}"
+            fi
           fi
 
-          # Never force-add: warn about regenerated lock files that .gitignore keeps out instead.
-          ignored=$(git ls-files --others --ignored --exclude-standard -- "${lockfiles[@]}")
           ignored_count=0
           if [[ -n "$ignored" ]]; then
             shown=""
