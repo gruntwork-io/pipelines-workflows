@@ -103,8 +103,8 @@ jobs:
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ secrets.PIPELINES_CUSTOMER_ORG_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
           PR_CREATE_TOKEN: ${{ secrets.PR_CREATE_TOKEN }}
         with:
-          # This job doesn't use propose_infra_change. It asks for it so that a run without
-          # permission to open the drift pull request fails here, not after every drift plan has run.
+          # The token isn't used here; consolidate_jobs fetches its own to open the drift pull request.
+          # Asking for it now means a run that can't get one fails before the drift plans run.
           token_requests: |
             [
               {"name": "gruntwork_read", "path": "pipelines-read/gruntwork-io", "fallback_env": "PIPELINES_GRUNTWORK_READ_TOKEN"},
