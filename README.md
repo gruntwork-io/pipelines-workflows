@@ -16,15 +16,27 @@ This workflow handles the CI/CD for deploying updates to infrastructure managed 
 
 ### [pipelines-lockfile-update.yml](./.github/workflows/pipelines-lockfile-update.yml)
 
-This workflow regenerates the `.terraform.lock.hcl` file of every Terragrunt unit in the repository with `terragrunt run --all ... providers lock`, recording provider hashes for each requested platform. It runs without cloud credentials and opens or updates a pull request against the branch it ran on. Only lock files are staged, so files Terragrunt generates in unit directories are never committed. If any unit can't be locked, the pull request still contains the lock files that were updated, the lock files of the units that failed are left out of it, and the run fails with a list of those units.
+This workflow regenerates the `.terraform.lock.hcl` file of every Terragrunt unit in the repository, recording provider hashes for each requested platform. It runs without cloud credentials and opens or updates a pull request against the branch it ran on. Only lock files are staged, so files Terragrunt generates in unit directories are never committed. If any unit can't be locked, the pull request still contains the lock files that were updated, the lock files of the units that failed are left out of it, and the run fails with a list of those units.
+
+How it runs:
+
+- `terragrunt run --all ... -- init -upgrade -backend=false` runs for every selected unit (without `-upgrade` when `pipelines_lockfile_update_upgrade` is `false`).
+- `terragrunt run --all ... -- providers lock -platform=...` then runs only for units whose lock file lacks `h1:` hashes for some published platform (fewer `h1:` than `zh:` hashes). It is skipped when no lock file does.
+- Only units that succeeded in every run they took part in are committed.
+- Failures in stack-generated units (under `.terragrunt-stack`) are reported as warnings and don't fail the run, because their lock files are never committed.
+- The Pipelines repository `ignore_list` setting is not applied; use `pipelines_lockfile_update_filter` to skip units.
+
+The pull request branch is force-pushed on every run, so don't push your own commits to it. The workflow refuses to use the repository's default branch.
 
 Lock files must not be gitignored: the workflow never force-adds files, and it warns about regenerated lock files that `.gitignore` keeps out of the pull request.
 
 Inputs:
 
-- `platforms` (default `"darwin_arm64,linux_amd64"`): comma- or whitespace-separated list of OpenTofu/Terraform platforms; each entry is passed as `-platform=<entry>`.
-- `pipelines_lockfile_update_branch` (default `"lockfile-update"`): the branch the lock file commit is pushed to.
-- `pipelines_lockfile_update_filter` (default `""`, every unit): comma- or newline-separated list of path globs, relative to the repository root, that limits which units are locked, e.g. `management/**`. Prefix an entry with `!` to exclude matching units, e.g. `!prod/_global/legacy-unit`. Each entry is passed as `--filter ./<glob>` (or `--filter '!./<glob>'`). A single unit whose `terraform_version_constraint` the installed OpenTofu/Terraform can't satisfy stops `run --all` from running any unit, so exclude such units here. Needs Terragrunt >= 1.0.0; mixing include and `!` exclude entries needs Terragrunt >= 1.0.5.
+- `platforms` (default `"darwin_arm64,linux_amd64"`): comma- or whitespace-separated list of OpenTofu/Terraform platforms; each entry is passed as `-platform=<entry>`. These are at least the platforms recorded; OpenTofu >= 1.12 already records hashes for every published platform during `init`.
+- `pipelines_lockfile_update_branch` (default `"lockfile-update"`): the branch the lock file commit is force-pushed to. It can't be the repository's default branch.
+- `pipelines_lockfile_update_filter` (default `""`, every unit): comma- or newline-separated list of path globs, relative to the repository root, that limits which units are locked, e.g. `management/**`. Prefix an entry with `!` to exclude matching units, e.g. `!prod/_global/legacy-unit`. Each entry is passed as `--filter '{./<glob>}'` or `--filter '!{./<glob>}'`. A single unit whose `terraform_version_constraint` the installed OpenTofu/Terraform can't satisfy stops `run --all` from running any unit, so exclude such units here. Needs Terragrunt >= 1.0.0; mixing include and `!` exclude entries needs Terragrunt >= 1.0.5.
+- `pipelines_lockfile_update_upgrade` (default `true`): run `init` with `-upgrade`, so providers move to the newest versions their constraints allow. Set to `false` to keep the versions already pinned in lock files.
+- `pipelines_lockfile_update_parallelism` (default `"8"`): the maximum number of units Terragrunt processes at once in each run (`--parallelism`).
 
 ```yaml
 name: Lockfile Update
@@ -32,6 +44,9 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "0 6 * * 1"
+permissions:
+  id-token: write
+  contents: read
 jobs:
   GruntworkPipelines:
     uses: gruntwork-io/pipelines-workflows/.github/workflows/pipelines-lockfile-update.yml@v4

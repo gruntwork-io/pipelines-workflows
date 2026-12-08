@@ -24,7 +24,7 @@ on:
       platforms:
         type: string
         default: "darwin_arm64,linux_amd64"
-        description: "Comma- and/or whitespace-separated list of OpenTofu/Terraform platforms to record provider hashes for (e.g. darwin_arm64,linux_amd64); each becomes -platform=<entry>"
+        description: "Comma- and/or whitespace-separated list of OpenTofu/Terraform platforms to record provider hashes for (e.g. darwin_arm64,linux_amd64); each becomes -platform=<entry>. These are at least the platforms recorded; OpenTofu >= 1.12 already records hashes for every published platform during init."
       pipelines_lockfile_update_branch:
         type: string
         default: "lockfile-update"
@@ -33,6 +33,14 @@ on:
         type: string
         default: ""
         description: "Comma or newline separated list of file globs to limit which units are locked, e.g. management/**. Prefix an entry with ! to exclude matching units, e.g. !prod/_global/legacy-unit. Empty locks every unit."
+      pipelines_lockfile_update_upgrade:
+        type: boolean
+        default: true
+        description: "Run init with -upgrade, so providers move to the newest versions the configuration's constraints allow. Set to false to keep the versions already pinned in lock files."
+      pipelines_lockfile_update_parallelism:
+        type: string
+        default: "8"
+        description: "Maximum number of units Terragrunt processes at once in each run (--parallelism)."
       api_base_url:
         type: string
         default: "https://api.prod.app.gruntwork.io/api/v1"
@@ -83,6 +91,9 @@ jobs:
   lockfile_update:
     name: Update Lock Files
     runs-on: ${{ fromJSON(inputs.runner) }}
+    concurrency:
+      group: pipelines-lockfile-update-${{ github.repository }}-${{ inputs.pipelines_lockfile_update_branch || 'lockfile-update' }}
+      cancel-in-progress: false
     steps:
       - name: Validate inputs
         id: inputs
@@ -91,8 +102,10 @@ jobs:
           PLATFORMS_INPUT: ${{ inputs.platforms }}
           FILTER_INPUT: ${{ inputs.pipelines_lockfile_update_filter }}
           LOCKFILE_BRANCH: ${{ inputs.pipelines_lockfile_update_branch || 'lockfile-update' }}
+          PARALLELISM_INPUT: ${{ inputs.pipelines_lockfile_update_parallelism }}
           BASE_REF: ${{ github.ref_name }}
           REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
 
@@ -113,8 +126,9 @@ jobs:
             exit 1
           fi
 
-          # Each filter entry becomes --filter ./<glob> or --filter !./<glob>. Only plain path
-          # characters are allowed: anything else could change the meaning of the filter expression.
+          # Each filter entry becomes --filter {./<glob>} or --filter !{./<glob>}: Terragrunt reads what is
+          # inside the braces literally as a path or glob (a trailing ... is not graph expansion). Only plain
+          # path characters are allowed: anything else could change the meaning of the filter expression.
           glob_re='^[A-Za-z0-9._*?/+@-]+$'
           dotdot_re='(^|/)\.\.(/|$)'
 
@@ -138,7 +152,7 @@ jobs:
               echo "::error::Invalid entry '$entry' in pipelines_lockfile_update_filter: expected a glob relative to the repository root, optionally prefixed with ! to exclude, e.g. management/** or !prod/_global/legacy-unit, using only letters, digits and . _ - + @ * ? / and no .. components."
               exit 1
             fi
-            filter="$negate./$glob"
+            filter="$negate{./$glob}"
             [[ " $filters " == *" $filter "* ]] || filters="${filters:+$filters }$filter"
             if [[ -n "$negate" ]]; then
               has_exclude=true
@@ -151,8 +165,21 @@ jobs:
             filter_mixed=true
           fi
 
+          parallelism="${PARALLELISM_INPUT#"${PARALLELISM_INPUT%%[![:space:]]*}"}"
+          parallelism="${parallelism%"${parallelism##*[![:space:]]}"}"
+          if [[ ! "$parallelism" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid pipelines_lockfile_update_parallelism '$PARALLELISM_INPUT': expected a whole number of at least 1, e.g. 8."
+            exit 1
+          fi
+
           if [[ -z "$LOCKFILE_BRANCH" ]] || ! git check-ref-format --branch "$LOCKFILE_BRANCH" > /dev/null 2>&1; then
             echo "::error::pipelines_lockfile_update_branch '$LOCKFILE_BRANCH' is not a valid branch name."
+            exit 1
+          fi
+
+          # Some event payloads may not carry the default branch; skip the check then.
+          if [[ -n "$DEFAULT_BRANCH" && "$LOCKFILE_BRANCH" == "$DEFAULT_BRANCH" ]]; then
+            echo "::error::pipelines_lockfile_update_branch '$LOCKFILE_BRANCH' is the repository's default branch; it is force-pushed, so use a dedicated branch."
             exit 1
           fi
 
@@ -168,10 +195,12 @@ jobs:
 
           echo "Platforms: $platforms"
           echo "Filter: ${filters:-(none, all units)}"
+          echo "Parallelism: $parallelism"
           {
             echo "platforms=$platforms"
             echo "filters=$filters"
             echo "filter_mixed=$filter_mixed"
+            echo "parallelism=$parallelism"
             echo "branch=$LOCKFILE_BRANCH"
             echo "base_ref=$BASE_REF"
           } >> "$GITHUB_OUTPUT"
@@ -262,6 +291,8 @@ jobs:
           PLATFORMS: ${{ steps.inputs.outputs.platforms }}
           FILTERS: ${{ steps.inputs.outputs.filters }}
           FILTER_MIXED: ${{ steps.inputs.outputs.filter_mixed }}
+          PARALLELISM: ${{ steps.inputs.outputs.parallelism }}
+          UPGRADE: ${{ inputs.pipelines_lockfile_update_upgrade }}
         run: |
           set -euo pipefail
 
@@ -271,13 +302,25 @@ jobs:
             platform_flags+=("-platform=$platform")
           done
 
-          common_flags=(--non-interactive --queue-ignore-errors --queue-ignore-dag-order)
+          # Flags shared by both runs.
+          common_flags=(--non-interactive --queue-ignore-errors --queue-ignore-dag-order --parallelism "$PARALLELISM")
+          # The user's filter selects the units of the init run only: providers lock gets the units that need it.
           # read -a splits on whitespace without glob-expanding the entries.
+          filter_flags=()
           if [[ -n "$FILTERS" ]]; then
             read -r -a filter_entries <<< "$FILTERS"
             for entry in "${filter_entries[@]}"; do
-              common_flags+=(--filter "$entry")
+              filter_flags+=(--filter "$entry")
             done
+          fi
+          # Flags for the providers lock run only.
+          lock_flags=(--no-auto-init)
+          # Provider cache flags per run (decision pending: --provider-cache vs OpenTofu's automatic provider cache dir).
+          init_cache_flags=()
+          lock_cache_flags=()
+          init_args=(init -backend=false)
+          if [[ "$UPGRADE" == "true" ]]; then
+            init_args=(init -upgrade -backend=false)
           fi
 
           version_ge() { [[ "$(printf '%s\n' "$2" "$1" | sort -V | head -n 1)" == "$2" ]]; }
@@ -306,25 +349,24 @@ jobs:
           lock_report="$RUNNER_TEMP/lockfile-update-lock-report.json"
           succeeded_file="$RUNNER_TEMP/lockfile-update-succeeded-units.txt"
           failed_file="$RUNNER_TEMP/lockfile-update-failed-units.txt"
+          stack_failed_file="$RUNNER_TEMP/lockfile-update-stack-failed-units.txt"
+          all_failed_file="$RUNNER_TEMP/lockfile-update-all-failed-units.txt"
           errors_file="$RUNNER_TEMP/lockfile-update-run-errors.txt"
-          rm -f "$init_report" "$lock_report"
+          needs_lock_file="$RUNNER_TEMP/lockfile-update-needs-lock-units.txt"
+          lock_filters_file="$RUNNER_TEMP/lockfile-update-lock-filters.txt"
+          rm -f "$init_report" "$lock_report" "$lock_filters_file"
 
-          init_cmd=(terragrunt run --all "${common_flags[@]}" --report-file "$init_report" -- init -backend=false)
-          lock_cmd=(terragrunt run --all "${common_flags[@]}" --no-auto-init --report-file "$lock_report" -- providers lock "${platform_flags[@]}")
+          # Empty arrays are expanded with ${a[@]+"${a[@]}"}: bash < 4.4 treats "${a[@]}" of one as unset under set -u.
+          init_cmd=(terragrunt run --all "${common_flags[@]}" ${filter_flags[@]+"${filter_flags[@]}"} ${init_cache_flags[@]+"${init_cache_flags[@]}"} --report-file "$init_report" -- "${init_args[@]}")
 
           echo "::group::${init_cmd[*]}"
           init_rc=0
           "${init_cmd[@]}" || init_rc=$?
           echo "::endgroup::"
 
-          echo "::group::${lock_cmd[*]}"
-          lock_rc=0
-          "${lock_cmd[@]}" || lock_rc=$?
-          echo "::endgroup::"
-
           # Unit paths go to succeeded_file and failed_file, relative to the repo root (the Open pull
-          # request step commits only the lock files of units that succeeded in both runs); other run
-          # errors go to errors_file.
+          # request step commits only the lock files of units that succeeded in every run they took part
+          # in); other run errors go to errors_file.
           normalize_unit() {
             local unit=$1 root
             for root in "$PWD" "$(pwd -P)"; do
@@ -352,7 +394,7 @@ jobs:
             fi
           }
 
-          : > "$failed_file"
+          : > "$all_failed_file"
           : > "$errors_file"
           collect_results() {
             local label=$1 rc=$2 report=$3 succeeded_out=$4 count failed
@@ -366,7 +408,7 @@ jobs:
               report_units "$report" '.Result == "succeeded"' > "$succeeded_out"
               failed=$(report_units "$report" '.Result != "succeeded" and .Result != "excluded"')
               if [[ -n "$failed" ]]; then
-                printf '%s\n' "$failed" >> "$failed_file"
+                printf '%s\n' "$failed" >> "$all_failed_file"
               elif (( rc != 0 )); then
                 echo "terragrunt run --all -- $label exited $rc but its run report lists no failed units (see the job log)" >> "$errors_file"
               fi
@@ -375,18 +417,122 @@ jobs:
 
           init_succeeded="$RUNNER_TEMP/lockfile-update-init-succeeded-units.txt"
           lock_succeeded="$RUNNER_TEMP/lockfile-update-lock-succeeded-units.txt"
-          collect_results "init -backend=false" "$init_rc" "$init_report" "$init_succeeded"
-          collect_results "providers lock" "$lock_rc" "$lock_report" "$lock_succeeded"
-          comm -12 "$init_succeeded" "$lock_succeeded" > "$succeeded_file"
-          sort -u -o "$failed_file" "$failed_file"
+          : > "$lock_succeeded"
+          collect_results "${init_args[*]}" "$init_rc" "$init_report" "$init_succeeded"
+
+          # zh: lists one hash per published platform, so a provider block with fewer h1: than zh: hashes (or no zh:) lacks h1: hashes for some platform.
+          needs_lock() {
+            awk '
+              /^provider / { h1 = 0; zh = 0; in_block = 1 }
+              /"h1:/ { h1++ }
+              /"zh:/ { zh++ }
+              in_block && /^}/ { in_block = 0; if (zh == 0 || h1 < zh) needed = 1 }
+              END { exit !needed }
+            ' "$1"
+          }
+
+          # Units that succeeded in init and whose committable lock file needs providers lock.
+          : > "$needs_lock_file"
+          while IFS= read -r unit; do
+            # Lock files in generated directories are never committed.
+            case "/$unit/" in
+              */.terragrunt-stack/* | */.terragrunt-cache/*) continue ;;
+            esac
+            lockfile="$unit/.terraform.lock.hcl"
+            if [[ "$unit" == "." ]]; then
+              lockfile=".terraform.lock.hcl"
+            fi
+            if [[ -f "$lockfile" ]] && needs_lock "$lockfile"; then
+              printf '%s\n' "$unit" >> "$needs_lock_file"
+            fi
+          done < "$init_succeeded"
+          needs_lock_count=$(grep -c . "$needs_lock_file" || true)
+
+          lock_units=0
+          if (( needs_lock_count == 0 )); then
+            lock_note="providers lock skipped: no unit to lock"
+            if [[ -s "$init_succeeded" ]]; then
+              lock_note="providers lock skipped: all lock files already record hashes for every published platform"
+            fi
+          elif [[ -n "$tg_version" ]] && version_ge "$tg_version" 1.0.0; then
+            # Each unit becomes a {./<unit>} filter, which Terragrunt reads literally as a path. The user's
+            # filter already selected the init run's units, and these are a subset of them.
+            : > "$lock_filters_file"
+            while IFS= read -r unit; do
+              case "$unit" in
+                *[{}]* | *$'\n'*)
+                  echo "$unit needed providers lock, but its path can't be written as a Terragrunt filter" >> "$errors_file"
+                  continue
+                  ;;
+              esac
+              if [[ "$unit" == "." ]]; then
+                echo "{.}" >> "$lock_filters_file"
+              else
+                echo "{./$unit}" >> "$lock_filters_file"
+              fi
+              lock_units=$((lock_units + 1))
+            done < "$needs_lock_file"
+            lock_flags+=(--filters-file "$lock_filters_file")
+            lock_note="providers lock ran for $lock_units unit(s)"
+            if (( lock_units == 0 )); then
+              lock_note="providers lock skipped: no unit to lock"
+            fi
+          else
+            # --filters-file needs Terragrunt >= 1.0.0, and so does a user filter: lock every unit.
+            lock_units=$needs_lock_count
+            lock_note="providers lock ran for all units: $lock_units unit(s) needed it, and --filters-file needs Terragrunt >= 1.0.0"
+          fi
+          echo "$lock_note"
+
+          if (( lock_units > 0 )); then
+            lock_cmd=(terragrunt run --all "${common_flags[@]}" "${lock_flags[@]}" ${lock_cache_flags[@]+"${lock_cache_flags[@]}"} --report-file "$lock_report" -- providers lock "${platform_flags[@]}")
+            echo "::group::${lock_cmd[*]}"
+            lock_rc=0
+            "${lock_cmd[@]}" || lock_rc=$?
+            echo "::endgroup::"
+            collect_results "providers lock" "$lock_rc" "$lock_report" "$lock_succeeded"
+          fi
+
+          # A unit's lock file is committed if the unit succeeded in init, failed in no run, and, if it
+          # needed providers lock, succeeded in that run too.
+          sort -u -o "$all_failed_file" "$all_failed_file"
+          not_locked_file="$RUNNER_TEMP/lockfile-update-not-locked-units.txt"
+          comm -23 "$needs_lock_file" "$lock_succeeded" > "$not_locked_file"
+          comm -23 "$init_succeeded" "$all_failed_file" | comm -23 - "$not_locked_file" > "$succeeded_file"
+
+          # Lock files of stack-generated units are never committed, so their failures only warn.
+          : > "$failed_file"
+          : > "$stack_failed_file"
+          while IFS= read -r unit; do
+            case "/$unit/" in
+              */.terragrunt-stack/*) printf '%s\n' "$unit" >> "$stack_failed_file" ;;
+              *) printf '%s\n' "$unit" >> "$failed_file" ;;
+            esac
+          done < "$all_failed_file"
+
           succeeded_count=$(grep -c . "$succeeded_file" || true)
           failed_count=$(grep -c . "$failed_file" || true)
+          stack_failed_count=$(grep -c . "$stack_failed_file" || true)
           run_error_count=$(grep -c . "$errors_file" || true)
+
+          if (( stack_failed_count > 0 )); then
+            shown=""
+            while IFS= read -r unit; do
+              shown="${shown:+$shown, }$unit"
+            done < <(head -n 10 "$stack_failed_file")
+            if (( stack_failed_count > 10 )); then
+              shown="$shown and $((stack_failed_count - 10)) more"
+            fi
+            echo "::warning::$stack_failed_count stack-generated unit(s) under .terragrunt-stack failed to lock. Their lock files are never committed, so they don't fail the run. Failed: $shown"
+          fi
 
           {
             echo "succeeded_count=$succeeded_count"
             echo "failed_count=$failed_count"
+            echo "stack_failed_count=$stack_failed_count"
             echo "run_error_count=$run_error_count"
+            echo "lock_units=$lock_units"
+            echo "lock_note=$lock_note"
             echo "terragrunt_version=${tg_version:-unknown}"
           } >> "$GITHUB_OUTPUT"
 
@@ -402,14 +548,15 @@ jobs:
           BASE_REF: ${{ steps.inputs.outputs.base_ref }}
           PLATFORMS: ${{ steps.inputs.outputs.platforms }}
           FILTERS: ${{ steps.inputs.outputs.filters }}
+          UPGRADE: ${{ inputs.pipelines_lockfile_update_upgrade }}
         run: |
           set -euo pipefail
           echo "::add-mask::$GH_TOKEN"
 
           # Stage only lock files: units without a terraform.source get generated files
           # (provider.tf, backend.tf, ...) written into the unit directory, and those must
-          # never be committed. Only units that succeeded in both runs are committed: a unit
-          # that fails or exits early in either run can still leave a partial lock file.
+          # never be committed. Only units that succeeded in every run they took part in are
+          # committed: a unit that fails or exits early in a run can still leave a partial lock file.
           succeeded_file="$RUNNER_TEMP/lockfile-update-succeeded-units.txt"
           failed_file="$RUNNER_TEMP/lockfile-update-failed-units.txt"
           errors_file="$RUNNER_TEMP/lockfile-update-run-errors.txt"
@@ -531,6 +678,12 @@ jobs:
             for platform in "${platform_list[@]}"; do
               echo "- \`$platform\`"
             done
+            echo
+            if [[ "$UPGRADE" == "true" ]]; then
+              echo "Providers were upgraded to the newest versions their constraints allow (\`init -upgrade\`)."
+            else
+              echo "Provider versions already pinned in lock files were kept."
+            fi
             if [[ -s "$failed_file" || -s "$errors_file" ]]; then
               echo
               echo "### Units that failed to lock"
@@ -555,11 +708,17 @@ jobs:
             fi
           } > "$body_file"
 
-          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$LOCKFILE_BRANCH" --state open --json number,url --jq '.[0] | select(.) | "\(.number) \(.url)"')
+          # Pull requests from forks can share the branch name; only this repository's own branch counts.
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$LOCKFILE_BRANCH" --state open --json number,url,baseRefName,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0] | select(.) | "\(.number) \(.baseRefName) \(.url)"')
           if [[ -n "$existing" ]]; then
-            read -r pr_number pr_url <<< "$existing"
+            read -r pr_number pr_base pr_url <<< "$existing"
             # gh api, not gh pr edit: older gh's pr edit fails on the Projects (classic) deprecation.
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr_number" -F "body=@$body_file" > /dev/null
+            if [[ "$pr_base" != "$BASE_REF" ]]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr_number" -F "body=@$body_file" -f "base=$BASE_REF" > /dev/null
+              echo "Changed the base branch of $pr_url from $pr_base to $BASE_REF."
+            else
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr_number" -F "body=@$body_file" > /dev/null
+            fi
           else
             pr_url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_REF" --head "$LOCKFILE_BRANCH" --title "Update provider lock files" --body-file "$body_file")
           fi
@@ -582,10 +741,14 @@ jobs:
           TERRAGRUNT_VERSION: ${{ steps.lock.outputs.terragrunt_version }}
           FAILED_COUNT: ${{ steps.lock.outputs.failed_count }}
           RUN_ERROR_COUNT: ${{ steps.lock.outputs.run_error_count }}
+          LOCK_NOTE: ${{ steps.lock.outputs.lock_note }}
           FILTERS: ${{ steps.inputs.outputs.filters }}
+          PARALLELISM: ${{ steps.inputs.outputs.parallelism }}
+          UPGRADE: ${{ inputs.pipelines_lockfile_update_upgrade }}
         run: |
           set -euo pipefail
           failed_file="$RUNNER_TEMP/lockfile-update-failed-units.txt"
+          stack_failed_file="$RUNNER_TEMP/lockfile-update-stack-failed-units.txt"
           errors_file="$RUNNER_TEMP/lockfile-update-run-errors.txt"
           filter_summary="(none, all units)"
           if [[ -n "$FILTERS" ]]; then
@@ -599,7 +762,22 @@ jobs:
             echo "- Terragrunt version: \`$TERRAGRUNT_VERSION\`"
             echo "- Platforms: ${PLATFORMS// /, }"
             echo "- Filter: $filter_summary"
+            echo "- Upgrade (\`init -upgrade\`): $UPGRADE"
+            echo "- Parallelism: $PARALLELISM"
+            echo "- Lock run: $LOCK_NOTE"
           } >> "$GITHUB_STEP_SUMMARY"
+
+          # Lock files of stack-generated units are never committed, so these don't fail the job.
+          if [[ -s "$stack_failed_file" ]]; then
+            {
+              echo
+              echo "### Stack-generated units that failed (never committed)"
+              echo
+              while IFS= read -r unit; do
+                echo "- \`$unit\`"
+              done < "$stack_failed_file"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
           if [[ ! -s "$failed_file" && ! -s "$errors_file" ]]; then
             exit 0
