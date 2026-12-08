@@ -29,6 +29,10 @@ on:
         type: string
         default: "lockfile-update"
         description: "Branch the lock file commit is pushed to and the pull request is opened from"
+      pipelines_lockfile_update_filter:
+        type: string
+        default: ""
+        description: "Comma or newline separated list of file globs to limit which units are locked, e.g. management/**. Prefix an entry with ! to exclude matching units, e.g. !prod/_global/legacy-unit. Empty locks every unit."
       api_base_url:
         type: string
         default: "https://api.prod.app.gruntwork.io/api/v1"
@@ -85,9 +89,10 @@ jobs:
         shell: bash
         env:
           PLATFORMS_INPUT: ${{ inputs.platforms }}
+          FILTER_INPUT: ${{ inputs.pipelines_lockfile_update_filter }}
           LOCKFILE_BRANCH: ${{ inputs.pipelines_lockfile_update_branch || 'lockfile-update' }}
           BASE_REF: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
+          REF: ${{ github.ref }}
         run: |
           set -euo pipefail
 
@@ -108,13 +113,51 @@ jobs:
             exit 1
           fi
 
+          # Each filter entry becomes --filter ./<glob> or --filter !./<glob>. Only plain path
+          # characters are allowed: anything else could change the meaning of the filter expression.
+          glob_re='^[A-Za-z0-9._*?/+@-]+$'
+          dotdot_re='(^|/)\.\.(/|$)'
+
+          filters=""
+          has_include=false
+          has_exclude=false
+          while IFS= read -r entry; do
+            entry="${entry#"${entry%%[![:space:]]*}"}"
+            entry="${entry%"${entry##*[![:space:]]}"}"
+            [[ -n "$entry" ]] || continue
+            negate=""
+            glob=$entry
+            if [[ "$glob" == '!'* ]]; then
+              negate='!'
+              glob=${glob#!}
+            fi
+            while [[ "$glob" == ./* ]]; do
+              glob=${glob#./}
+            done
+            if [[ -z "$glob" || ! "$glob" =~ $glob_re || "$glob" == /* || "$glob" =~ $dotdot_re ]]; then
+              echo "::error::Invalid entry '$entry' in pipelines_lockfile_update_filter: expected a glob relative to the repository root, optionally prefixed with ! to exclude, e.g. management/** or !prod/_global/legacy-unit, using only letters, digits and . _ - + @ * ? / and no .. components."
+              exit 1
+            fi
+            filter="$negate./$glob"
+            [[ " $filters " == *" $filter "* ]] || filters="${filters:+$filters }$filter"
+            if [[ -n "$negate" ]]; then
+              has_exclude=true
+            else
+              has_include=true
+            fi
+          done < <(printf '%s\n' "$FILTER_INPUT" | tr ',' '\n')
+          filter_mixed=false
+          if [[ "$has_include" == true && "$has_exclude" == true ]]; then
+            filter_mixed=true
+          fi
+
           if [[ -z "$LOCKFILE_BRANCH" ]] || ! git check-ref-format --branch "$LOCKFILE_BRANCH" > /dev/null 2>&1; then
             echo "::error::pipelines_lockfile_update_branch '$LOCKFILE_BRANCH' is not a valid branch name."
             exit 1
           fi
 
-          if [[ "$REF_TYPE" != "branch" ]]; then
-            echo "::error::This workflow must run on a branch, not a $REF_TYPE ($BASE_REF): the pull request targets the branch it ran on."
+          if [[ "$REF" != refs/heads/* ]]; then
+            echo "::error::This workflow must run on a branch, not $REF: the pull request targets the branch it ran on."
             exit 1
           fi
 
@@ -124,8 +167,11 @@ jobs:
           fi
 
           echo "Platforms: $platforms"
+          echo "Filter: ${filters:-(none, all units)}"
           {
             echo "platforms=$platforms"
+            echo "filters=$filters"
+            echo "filter_mixed=$filter_mixed"
             echo "branch=$LOCKFILE_BRANCH"
             echo "base_ref=$BASE_REF"
           } >> "$GITHUB_OUTPUT"
@@ -214,6 +260,8 @@ jobs:
         working-directory: ./infra-live-repo
         env:
           PLATFORMS: ${{ steps.inputs.outputs.platforms }}
+          FILTERS: ${{ steps.inputs.outputs.filters }}
+          FILTER_MIXED: ${{ steps.inputs.outputs.filter_mixed }}
         run: |
           set -euo pipefail
 
@@ -224,11 +272,31 @@ jobs:
           done
 
           common_flags=(--non-interactive --queue-ignore-errors --queue-ignore-dag-order)
+          # read -a splits on whitespace without glob-expanding the entries.
+          if [[ -n "$FILTERS" ]]; then
+            read -r -a filter_entries <<< "$FILTERS"
+            for entry in "${filter_entries[@]}"; do
+              common_flags+=(--filter "$entry")
+            done
+          fi
+
+          version_ge() { [[ "$(printf '%s\n' "$2" "$1" | sort -V | head -n 1)" == "$2" ]]; }
+          tg_version=$(terragrunt --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1) || true
+          echo "Terragrunt version: ${tg_version:-unknown}"
+          echo "Filter: ${FILTERS:-(none, all units)}"
+
+          if [[ -n "$FILTERS" ]] && { [[ -z "$tg_version" ]] || ! version_ge "$tg_version" 1.0.0; }; then
+            echo "::error::pipelines_lockfile_update_filter needs Terragrunt >= 1.0.0, but the detected Terragrunt version is ${tg_version:-unknown}."
+            exit 1
+          fi
+          if [[ "$FILTER_MIXED" == "true" ]] && ! version_ge "$tg_version" 1.0.5; then
+            echo "::error::Mixing include and ! exclude entries in pipelines_lockfile_update_filter needs Terragrunt >= 1.0.5, but the detected Terragrunt version is ${tg_version:-unknown}."
+            exit 1
+          fi
 
           # --no-dependency-outputs keeps dependency blocks from calling `output`, which
           # needs cloud credentials. It only exists in Terragrunt >= 1.2.0.
-          tg_version=$(terragrunt --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1) || true
-          if [[ -n "$tg_version" && "$(printf '%s\n' 1.2.0 "$tg_version" | sort -V | head -n 1)" == "1.2.0" ]]; then
+          if [[ -n "$tg_version" ]] && version_ge "$tg_version" 1.2.0; then
             common_flags+=(--no-dependency-outputs)
           else
             echo "::warning::Terragrunt version ${tg_version:-unknown}: --no-dependency-outputs needs Terragrunt >= 1.2.0, so dependency outputs are resolved normally. Units whose dependency blocks do not allow mock_outputs for init and providers may fail without cloud credentials."
@@ -237,6 +305,7 @@ jobs:
           init_report="$RUNNER_TEMP/lockfile-update-init-report.json"
           lock_report="$RUNNER_TEMP/lockfile-update-lock-report.json"
           failed_file="$RUNNER_TEMP/lockfile-update-failed-units.txt"
+          errors_file="$RUNNER_TEMP/lockfile-update-run-errors.txt"
           rm -f "$init_report" "$lock_report"
 
           init_cmd=(terragrunt run --all "${common_flags[@]}" --report-file "$init_report" -- init -backend=false)
@@ -252,27 +321,50 @@ jobs:
           "${lock_cmd[@]}" || lock_rc=$?
           echo "::endgroup::"
 
+          # Failed unit paths go to failed_file, relative to the repo root (the Open pull request
+          # step keeps their lock files out of the commit); other run errors go to errors_file.
+          normalize_unit() {
+            local unit=$1 root
+            for root in "$PWD" "$(pwd -P)"; do
+              if [[ "$unit" == "$root" || "$unit" == "$root/"* ]]; then
+                unit=${unit#"$root"}
+                unit=${unit#/}
+                break
+              fi
+            done
+            while [[ "$unit" == ./* ]]; do
+              unit=${unit#./}
+            done
+            unit=${unit%/}
+            printf '%s\n' "${unit:-.}"
+          }
+
+          : > "$failed_file"
+          : > "$errors_file"
           collect_failures() {
-            local label=$1 rc=$2 report=$3 units
+            local label=$1 rc=$2 report=$3 units unit
             if [[ -s "$report" ]] && units=$(jq -r '.[] | select(.Result == "failed" or .Result == "early exit") | .Name' "$report"); then
               if [[ -n "$units" ]]; then
-                printf '%s\n' "$units"
+                while IFS= read -r unit; do
+                  normalize_unit "$unit" >> "$failed_file"
+                done <<< "$units"
               elif (( rc != 0 )); then
-                echo "terragrunt run --all -- $label exited $rc but its run report lists no failed units (see the job log)"
+                echo "terragrunt run --all -- $label exited $rc but its run report lists no failed units (see the job log)" >> "$errors_file"
               fi
             elif (( rc != 0 )); then
-              echo "terragrunt run --all -- $label exited $rc without a readable run report (see the job log)"
+              echo "terragrunt run --all -- $label exited $rc without a readable run report (see the job log)" >> "$errors_file"
             fi
           }
 
-          {
-            collect_failures "init -backend=false" "$init_rc" "$init_report"
-            collect_failures "providers lock" "$lock_rc" "$lock_report"
-          } | sort -u > "$failed_file"
+          collect_failures "init -backend=false" "$init_rc" "$init_report"
+          collect_failures "providers lock" "$lock_rc" "$lock_report"
+          sort -u -o "$failed_file" "$failed_file"
           failed_count=$(grep -c . "$failed_file" || true)
+          run_error_count=$(grep -c . "$errors_file" || true)
 
           {
             echo "failed_count=$failed_count"
+            echo "run_error_count=$run_error_count"
             echo "terragrunt_version=${tg_version:-unknown}"
           } >> "$GITHUB_OUTPUT"
 
@@ -294,13 +386,59 @@ jobs:
           # Stage only lock files: units without a terraform.source get generated files
           # (provider.tf, backend.tf, ...) written into the unit directory, and those must
           # never be committed. git add fails on a pathspec that matches nothing, hence the check.
-          lockfiles=(':(glob)**/.terraform.lock.hcl' ':(exclude,glob)**/.terragrunt-cache/**')
+          lockfiles=(':(glob)**/.terraform.lock.hcl' ':(exclude,glob)**/.terragrunt-cache/**' ':(exclude,glob)**/.terragrunt-stack/**')
+          # A unit whose init fails can still leave a partial lock file: keep failed units' lock files out.
+          # git add fails on an exclude pathspec that names an ignored path, so skip those: the
+          # glob above never stages ignored files anyway.
+          failed_file="$RUNNER_TEMP/lockfile-update-failed-units.txt"
+          errors_file="$RUNNER_TEMP/lockfile-update-run-errors.txt"
+          while IFS= read -r unit; do
+            [[ -n "$unit" ]] || continue
+            lockfile="$unit/.terraform.lock.hcl"
+            if [[ "$unit" == "." ]]; then
+              lockfile=".terraform.lock.hcl"
+            fi
+            if ! git check-ignore -q -- "$lockfile"; then
+              lockfiles+=(":(exclude,literal)$lockfile")
+            fi
+          done < "$failed_file"
           if [[ -n "$(git ls-files --cached --others --exclude-standard -- "${lockfiles[@]}")" ]]; then
             git add -- "${lockfiles[@]}"
           fi
 
+          # Never force-add: warn about regenerated lock files that .gitignore keeps out instead.
+          ignored=$(git ls-files --others --ignored --exclude-standard -- "${lockfiles[@]}")
+          ignored_count=0
+          if [[ -n "$ignored" ]]; then
+            shown=""
+            while IFS= read -r path; do
+              ignored_count=$((ignored_count + 1))
+              if (( ignored_count <= 10 )); then
+                shown="${shown:+$shown, }$path"
+              fi
+            done <<< "$ignored"
+            if (( ignored_count > 10 )); then
+              shown="$shown and $((ignored_count - 10)) more"
+            fi
+            fix="Remove .terraform.lock.hcl from .gitignore to commit them."
+            echo "::warning::$ignored_count regenerated lock file(s) are ignored by .gitignore and were not committed. $fix Ignored: $shown"
+            {
+              echo "### Lock files ignored by .gitignore"
+              echo
+              echo "$fix"
+              echo
+              while IFS= read -r path; do
+                echo "- \`$path\`"
+              done <<< "$ignored"
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
           if git diff --cached --quiet; then
             msg="No provider lock files changed; no commit or pull request created."
+            if (( ignored_count > 0 )); then
+              msg="No committable provider lock files changed; $ignored_count were ignored by .gitignore (see the warning). No commit or pull request created."
+            fi
             echo "::notice::$msg"
             echo "$msg" >> "$GITHUB_STEP_SUMMARY"
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -320,7 +458,6 @@ jobs:
           push_url="https://x-access-token:${GH_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
           git push --force "$push_url" "HEAD:refs/heads/$LOCKFILE_BRANCH"
 
-          failed_file="$RUNNER_TEMP/lockfile-update-failed-units.txt"
           body_file="$RUNNER_TEMP/lockfile-update-pr-body.md"
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           {
@@ -331,13 +468,25 @@ jobs:
             for platform in "${platform_list[@]}"; do
               echo "- \`$platform\`"
             done
-            if [[ -s "$failed_file" ]]; then
+            if [[ -s "$failed_file" || -s "$errors_file" ]]; then
               echo
               echo "### Units that failed to lock"
               echo
-              while IFS= read -r unit; do
-                echo "- \`$unit\`"
-              done < "$failed_file"
+              if [[ -s "$failed_file" ]]; then
+                echo "Their lock files were left out of this pull request."
+                echo
+                while IFS= read -r unit; do
+                  echo "- \`$unit\`"
+                done < "$failed_file"
+              fi
+              if [[ -s "$errors_file" ]]; then
+                echo
+                echo "#### Run errors"
+                echo
+                while IFS= read -r line; do
+                  echo "- $line"
+                done < "$errors_file"
+              fi
               echo
               echo "See the [workflow run]($run_url) for the errors."
             fi
@@ -368,27 +517,47 @@ jobs:
           PLATFORMS: ${{ steps.inputs.outputs.platforms }}
           TERRAGRUNT_VERSION: ${{ steps.lock.outputs.terragrunt_version }}
           FAILED_COUNT: ${{ steps.lock.outputs.failed_count }}
+          RUN_ERROR_COUNT: ${{ steps.lock.outputs.run_error_count }}
+          FILTERS: ${{ steps.inputs.outputs.filters }}
         run: |
           set -euo pipefail
           failed_file="$RUNNER_TEMP/lockfile-update-failed-units.txt"
+          errors_file="$RUNNER_TEMP/lockfile-update-run-errors.txt"
+          filter_summary="(none, all units)"
+          if [[ -n "$FILTERS" ]]; then
+            read -r -a filter_entries <<< "$FILTERS"
+            filter_summary=$(printf "\`%s\`, " "${filter_entries[@]}")
+            filter_summary=${filter_summary%, }
+          fi
           {
             echo "## Lockfile Update"
             echo
             echo "- Terragrunt version: \`$TERRAGRUNT_VERSION\`"
             echo "- Platforms: ${PLATFORMS// /, }"
+            echo "- Filter: $filter_summary"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [[ ! -s "$failed_file" ]]; then
+          if [[ ! -s "$failed_file" && ! -s "$errors_file" ]]; then
             exit 0
           fi
 
           {
-            echo
-            echo "### Units that failed to lock"
-            echo
-            while IFS= read -r unit; do
-              echo "- \`$unit\`"
-            done < "$failed_file"
+            if [[ -s "$failed_file" ]]; then
+              echo
+              echo "### Units that failed to lock"
+              echo
+              while IFS= read -r unit; do
+                echo "- \`$unit\`"
+              done < "$failed_file"
+            fi
+            if [[ -s "$errors_file" ]]; then
+              echo
+              echo "### Run errors"
+              echo
+              while IFS= read -r line; do
+                echo "- $line"
+              done < "$errors_file"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "::error::$FAILED_COUNT unit(s) failed to lock; see the job summary and log."
+          echo "::error::$FAILED_COUNT unit(s) failed to lock and $RUN_ERROR_COUNT run error(s) occurred; see the job summary and log."
           exit 1
