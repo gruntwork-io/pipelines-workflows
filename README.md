@@ -20,10 +20,10 @@ This workflow regenerates the `.terraform.lock.hcl` file of every Terragrunt uni
 
 How it runs:
 
-- `terragrunt run --all ... -- init -upgrade -backend=false` runs for every selected unit (without `-upgrade` when `pipelines_lockfile_update_upgrade` is `false`).
-- `terragrunt run --all ... -- providers lock -platform=...` then runs only for units whose lock file lacks `h1:` hashes for some published platform (fewer `h1:` than `zh:` hashes). It is skipped when no lock file does.
-- Providers installed only from a filesystem or network mirror record `h1:` hashes but no `zh:` hashes. Those lock files are always treated as needing `providers lock`, which fetches from the provider's origin registry.
-- On Terraform, `init` records `h1:` hashes only for the platform it runs on, so expect `providers lock` to run for every unit on every run. OpenTofu >= 1.12 records them for every published platform, so it usually skips this step.
+- `terragrunt run --all --provider-cache ... -- init -upgrade -backend=false` runs for every selected unit (without `-upgrade` when `pipelines_lockfile_update_upgrade` is `false`). Terragrunt's provider cache shares provider downloads between units.
+- `terragrunt run --all --provider-cache ... -- providers lock -platform=...` then runs for every unit that `init` wrote a lock file for. Through the provider cache, `init` records each provider's exact version as the lock file's `constraints` and drops its header comment; `providers lock` restores both and records `h1:` hashes for each requested platform.
+- With Terraform, `providers lock` through the Terragrunt provider cache server can time out on slow or congested links: it was seen to funnel downloads through one upstream connection and to time out fetching `SHA256SUMS`. If that happens, re-run the workflow or lower `pipelines_lockfile_update_parallelism`.
+- OpenTofu's `providers lock` bypasses every cache and downloads each requested platform for every unit (roughly 340 MB per unit for the AWS provider at two platforms), so expect long runs in large repositories. Use `pipelines_lockfile_update_filter` to split them across several runs.
 - Only units that succeeded in every run they took part in are committed.
 - Failures in stack-generated units (under `.terragrunt-stack`) are reported as warnings and don't fail the run, because their lock files are never committed.
 - The Pipelines repository `ignore_list` setting is not applied; use `pipelines_lockfile_update_filter` to skip units.

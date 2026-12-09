@@ -316,9 +316,21 @@ jobs:
           fi
           # Flags for the providers lock run only.
           lock_flags=(--no-auto-init)
-          # Provider cache flags per run (decision pending: --provider-cache vs OpenTofu's automatic provider cache dir).
-          init_cache_flags=()
-          lock_cache_flags=()
+          # Both runs share provider downloads through Terragrunt's provider cache. With --provider-cache, init records
+          # each provider's exact version as the lock file's constraints and drops its header; providers lock restores
+          # both, so every unit init locked needs it. Never add --provider-cache-token: command lines are echoed to the log.
+          # On Terraform, providers lock through the cache server can time out on slow or congested links (downloads funnel
+          # through one upstream connection, SHA256SUMS fetches time out): re-run, or lower pipelines_lockfile_update_parallelism.
+          # OpenTofu's providers lock bypasses every cache and downloads each requested platform for every unit, so large
+          # repositories take long; pipelines_lockfile_update_filter can split them.
+          init_cache_flags=(--provider-cache)
+          lock_cache_flags=(--provider-cache)
+          init_uses_provider_cache=false
+          for flag in ${init_cache_flags[@]+"${init_cache_flags[@]}"}; do
+            if [[ "$flag" == "--provider-cache" ]]; then
+              init_uses_provider_cache=true
+            fi
+          done
           init_args=(init -backend=false)
           if [[ "$UPGRADE" == "true" ]]; then
             init_args=(init -upgrade -backend=false)
@@ -398,9 +410,6 @@ jobs:
 
           : > "$all_failed_file"
           : > "$errors_file"
-          ran_no_units() {
-            echo "terragrunt run --all -- $1 ran no units (exit $2). Terragrunt stops before running any unit when one unit's terraform_version_constraint isn't met by the installed OpenTofu/Terraform; exclude such units with !path entries in pipelines_lockfile_update_filter. A filter that matches no units has the same effect."
-          }
           # When the report is a readable empty array, collect_results writes no run error and sets
           # report_was_empty=true: the caller writes one. When it isn't readable, collect_results writes
           # a run error and sets report_readable=false.
@@ -443,13 +452,13 @@ jobs:
             fi
             echo "::endgroup::"
             if [[ ! "$found_units" =~ ^[0-9]+$ ]]; then
-              ran_no_units "${init_args[*]}" "$init_rc" >> "$errors_file"
+              echo "terragrunt run --all -- ${init_args[*]} ran no units (exit $init_rc). Terragrunt stops before running any unit when one unit's terraform_version_constraint isn't met by the installed OpenTofu/Terraform (look for \"does not satisfy\" or \"version check failed for unit\" in the log); exclude such units with !path entries in pipelines_lockfile_update_filter. A filter that matches no units has the same effect." >> "$errors_file"
             elif (( found_units > 0 )); then
-              echo "terragrunt run --all -- ${init_args[*]} ran no units (exit $init_rc) although $found_units unit(s) match: most likely a unit's terraform_version_constraint isn't met by the installed OpenTofu/Terraform. Find the unit in the log line containing \"does not satisfy the constraint\" and exclude it with a !path entry in pipelines_lockfile_update_filter." >> "$errors_file"
+              echo "terragrunt run --all -- ${init_args[*]} ran no units (exit $init_rc) although $found_units unit(s) match: most likely a unit's terraform_version_constraint isn't met by the installed OpenTofu/Terraform. Find the unit in the log line containing \"does not satisfy\" (or \"version check failed for unit\") and exclude it with a !path entry in pipelines_lockfile_update_filter." >> "$errors_file"
             elif [[ -n "$FILTERS" ]]; then
-              echo "the filter matched no units: $FILTERS. Check pipelines_lockfile_update_filter." >> "$errors_file"
+              echo "the filter matched no units (stack-generated units aren't counted): $FILTERS. Check pipelines_lockfile_update_filter." >> "$errors_file"
             else
-              echo "terragrunt found no units in the repository." >> "$errors_file"
+              echo "terragrunt found no units in the repository (stack-generated units aren't counted)." >> "$errors_file"
             fi
           fi
 
@@ -464,7 +473,8 @@ jobs:
             ' "$1"
           }
 
-          # Units that succeeded in init and whose committable lock file needs providers lock.
+          # Units that succeeded in init and whose committable lock file needs providers lock: when init used
+          # --provider-cache, every such unit; otherwise only those needs_lock reports.
           : > "$needs_lock_file"
           while IFS= read -r unit; do
             # Lock files in generated directories are never committed.
@@ -475,16 +485,17 @@ jobs:
             if [[ "$unit" == "." ]]; then
               lockfile=".terraform.lock.hcl"
             fi
-            if [[ -f "$lockfile" ]] && needs_lock "$lockfile"; then
+            if [[ -f "$lockfile" ]] && { [[ "$init_uses_provider_cache" == true ]] || needs_lock "$lockfile"; }; then
               printf '%s\n' "$unit" >> "$needs_lock_file"
             fi
           done < "$init_succeeded"
           needs_lock_count=$(grep -c . "$needs_lock_file" || true)
 
           lock_units=0
+          cache_reason="init used --provider-cache, which records exact-version constraints that providers lock corrects"
           if (( needs_lock_count == 0 )); then
             lock_note="providers lock skipped: no unit to lock"
-            if [[ -s "$init_succeeded" ]]; then
+            if [[ -s "$init_succeeded" && "$init_uses_provider_cache" != true ]]; then
               lock_note="providers lock skipped: all lock files already record hashes for every published platform"
             fi
           elif [[ -n "$tg_version" ]] && version_ge "$tg_version" 1.0.0; then
@@ -512,6 +523,9 @@ jobs:
             done < "$needs_lock_file"
             lock_flags+=(--filters-file "$lock_filters_file")
             lock_note="providers lock ran for $lock_units unit(s)"
+            if [[ "$init_uses_provider_cache" == true ]]; then
+              lock_note="providers lock ran for $lock_units unit(s): $cache_reason"
+            fi
             if (( lock_units == 0 )); then
               lock_note="providers lock skipped: no unit to lock"
             fi
@@ -520,6 +534,9 @@ jobs:
             cp "$needs_lock_file" "$lock_requested_file"
             lock_units=$needs_lock_count
             lock_note="providers lock ran for all units: $lock_units unit(s) needed it, and --filters-file needs Terragrunt >= 1.0.0"
+            if [[ "$init_uses_provider_cache" == true ]]; then
+              lock_note="providers lock ran for all units: $lock_units unit(s) needed it ($cache_reason), and --filters-file needs Terragrunt >= 1.0.0"
+            fi
           fi
           echo "$lock_note"
 
@@ -532,7 +549,7 @@ jobs:
             collect_results "providers lock" "$lock_rc" "$lock_report" "$lock_succeeded"
             # This run only gets units that need it, so an empty report isn't a filter problem.
             if [[ "$report_was_empty" == true ]]; then
-              ran_no_units "providers lock" "$lock_rc" >> "$errors_file"
+              echo "terragrunt run --all -- providers lock ran none of the $lock_units requested unit(s) (exit $lock_rc); see the job log." >> "$errors_file"
             elif [[ "$report_readable" == true ]]; then
               # A requested unit the report lists neither as succeeded nor as failed is never committed; say so.
               comm -23 "$lock_requested_file" "$lock_succeeded" | comm -23 - <(sort -u "$all_failed_file") | while IFS= read -r unit; do
@@ -542,7 +559,8 @@ jobs:
           fi
 
           # A unit's lock file is committed if the unit succeeded in init, failed in no run, and, if it
-          # needed providers lock, succeeded in that run too.
+          # needed providers lock, succeeded in that run too. This keeps an init-only lock file, with
+          # exact-version constraints, out of the commit when the unit's providers lock didn't succeed.
           sort -u -o "$all_failed_file" "$all_failed_file"
           not_locked_file="$RUNNER_TEMP/lockfile-update-not-locked-units.txt"
           comm -23 "$needs_lock_file" "$lock_succeeded" > "$not_locked_file"
