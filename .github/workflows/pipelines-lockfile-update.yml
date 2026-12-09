@@ -316,9 +316,10 @@ jobs:
           fi
           # Flags for the providers lock run only.
           lock_flags=(--no-auto-init)
-          # Both runs share provider downloads through Terragrunt's provider cache. With --provider-cache, init records
-          # each provider's exact version as the lock file's constraints and drops its header; providers lock restores
-          # both, so every unit init locked needs it. Never add --provider-cache-token: command lines are echoed to the log.
+          # Both runs share provider downloads through Terragrunt's provider cache. init with --provider-cache can record
+          # a provider's exact version as its constraints and drop the lock file header (seen for units with a
+          # terraform.source); providers lock restores both, so every unit init locked needs it. Never add
+          # --provider-cache-token: command lines are echoed to the log.
           # On Terraform, providers lock through the cache server can time out on slow or congested links (downloads funnel
           # through one upstream connection, SHA256SUMS fetches time out): re-run, or lower pipelines_lockfile_update_parallelism.
           # OpenTofu's providers lock bypasses every cache and downloads each requested platform for every unit, so large
@@ -440,9 +441,10 @@ jobs:
           : > "$lock_succeeded"
           collect_results "${init_args[*]}" "$init_rc" "$init_report" "$init_succeeded"
 
-          # An empty init report means the filter matches no units, or a unit's terraform_version_constraint
-          # isn't met, which stops Terragrunt before it runs any unit. terragrunt find with the same filter
-          # tells them apart; stacks don't count as units.
+          # An empty init report means the filter matches no units, or a unit's configuration can't be evaluated
+          # (an unmet terraform_version_constraint, or a function that needs cloud credentials), which stops
+          # Terragrunt before it runs any unit. terragrunt find with the same filter tells them apart; stacks
+          # don't count as units.
           if [[ "$report_was_empty" == true ]]; then
             find_cmd=(terragrunt find --non-interactive --json ${filter_flags[@]+"${filter_flags[@]}"})
             echo "::group::${find_cmd[*]}"
@@ -452,9 +454,9 @@ jobs:
             fi
             echo "::endgroup::"
             if [[ ! "$found_units" =~ ^[0-9]+$ ]]; then
-              echo "terragrunt run --all -- ${init_args[*]} ran no units (exit $init_rc). Terragrunt stops before running any unit when one unit's terraform_version_constraint isn't met by the installed OpenTofu/Terraform (look for \"does not satisfy\" or \"version check failed for unit\" in the log); exclude such units with !path entries in pipelines_lockfile_update_filter. A filter that matches no units has the same effect." >> "$errors_file"
+              echo "terragrunt run --all -- ${init_args[*]} ran no units (exit $init_rc). Terragrunt stops before running any unit when one unit's configuration can't be evaluated, most often a terraform_version_constraint the installed OpenTofu/Terraform doesn't meet (\"does not satisfy\") or a function that needs cloud credentials (get_aws_account_id, run_cmd, sops_decrypt_file); a filter that matches no units has the same effect. The ERROR lines in the job log name the unit; exclude it with a !path entry in pipelines_lockfile_update_filter." >> "$errors_file"
             elif (( found_units > 0 )); then
-              echo "terragrunt run --all -- ${init_args[*]} ran no units (exit $init_rc) although $found_units unit(s) match: most likely a unit's terraform_version_constraint isn't met by the installed OpenTofu/Terraform. Find the unit in the log line containing \"does not satisfy\" (or \"version check failed for unit\") and exclude it with a !path entry in pipelines_lockfile_update_filter." >> "$errors_file"
+              echo "terragrunt run --all -- ${init_args[*]} ran no units (exit $init_rc) although $found_units unit(s) match: Terragrunt stops before running any unit when one unit's configuration can't be evaluated, most often a terraform_version_constraint the installed OpenTofu/Terraform doesn't meet (\"does not satisfy\") or a function that needs cloud credentials (get_aws_account_id, run_cmd, sops_decrypt_file). The ERROR lines in the job log name the unit; exclude it with a !path entry in pipelines_lockfile_update_filter." >> "$errors_file"
             elif [[ -n "$FILTERS" ]]; then
               echo "the filter matched no units (stack-generated units aren't counted): $FILTERS. Check pipelines_lockfile_update_filter." >> "$errors_file"
             else
@@ -492,7 +494,7 @@ jobs:
           needs_lock_count=$(grep -c . "$needs_lock_file" || true)
 
           lock_units=0
-          cache_reason="init used --provider-cache, which records exact-version constraints that providers lock corrects"
+          cache_reason="init used --provider-cache, which can record exact-version constraints and drop the lock file header; providers lock restores both"
           if (( needs_lock_count == 0 )); then
             lock_note="providers lock skipped: no unit to lock"
             if [[ -s "$init_succeeded" && "$init_uses_provider_cache" != true ]]; then
@@ -559,8 +561,8 @@ jobs:
           fi
 
           # A unit's lock file is committed if the unit succeeded in init, failed in no run, and, if it
-          # needed providers lock, succeeded in that run too. This keeps an init-only lock file, with
-          # exact-version constraints, out of the commit when the unit's providers lock didn't succeed.
+          # needed providers lock, succeeded in that run too. This keeps an init-only lock file, which can
+          # carry exact-version constraints, out of the commit when the unit's providers lock didn't succeed.
           sort -u -o "$all_failed_file" "$all_failed_file"
           not_locked_file="$RUNNER_TEMP/lockfile-update-not-locked-units.txt"
           comm -23 "$needs_lock_file" "$lock_succeeded" > "$not_locked_file"
