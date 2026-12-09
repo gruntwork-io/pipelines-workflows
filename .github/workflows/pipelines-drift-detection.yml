@@ -118,7 +118,7 @@ jobs:
         env:
           WITHHELD_MESSAGE: ${{ fromJson(steps.pipelines-tokens.outputs.withheld_scopes || '{}')['propose-infra-change'] }}
         run: |
-          echo "::error::Drift detection opens a pull request, so it needs propose_infra_change. Gruntwork withheld it from this run: $WITHHELD_MESSAGE"
+          echo "::error::Drift detection opens a pull request, so it needs propose_infra_change. The Gruntwork Developer Portal API withheld it from this run: $WITHHELD_MESSAGE"
           exit 1
 
       - name: Checkout Pipelines Actions
