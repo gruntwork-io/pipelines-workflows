@@ -44,7 +44,7 @@ on:
         description: "Repository to fetch pipelines actions from (e.g. use your org/repo for self-hosted)"
       pipelines_actions_ref:
         type: string
-        default: "v4.16.4"
+        default: "v4.17.0"
         description: "For Gruntwork internal testing - the ref of the pipelines actions to use"
       pipelines_credentials_repo:
         type: string
@@ -52,7 +52,7 @@ on:
         description: "Repository to fetch pipelines credentials from (e.g. use your org/repo for self-hosted)"
       pipelines_credentials_ref:
         type: string
-        default: "v2.1.0"
+        default: "v2.2.0"
         description: "For Gruntwork internal testing - the ref of the pipelines credentials to use"
 
     secrets:
@@ -101,13 +101,25 @@ jobs:
         env:
           PIPELINES_GRUNTWORK_READ_TOKEN: ${{ secrets.PIPELINES_GRUNTWORK_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
           PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ secrets.PIPELINES_CUSTOMER_ORG_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
+          PR_CREATE_TOKEN: ${{ secrets.PR_CREATE_TOKEN }}
         with:
+          # propose_infra_change isn't used in this job; consolidate_jobs fetches its own to open the drift pull request.
+          # We ask for it now so we fail early if it's unavailable, rather than failing after an expensive drift run is nearly complete.
           token_requests: |
             [
               {"name": "gruntwork_read", "path": "pipelines-read/gruntwork-io", "fallback_env": "PIPELINES_GRUNTWORK_READ_TOKEN"},
-              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"}
+              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"},
+              {"name": "propose_infra_change", "path": "propose-infra-change/${{ github.repository_owner }}", "fallback_env": "PR_CREATE_TOKEN"}
             ]
           api_base_url: ${{ inputs.api_base_url }}
+
+      - name: Fail if propose_infra_change is withheld
+        if: fromJson(steps.pipelines-tokens.outputs.withheld_scopes || '{}')['propose-infra-change']
+        env:
+          WITHHELD_MESSAGE: ${{ fromJson(steps.pipelines-tokens.outputs.withheld_scopes || '{}')['propose-infra-change'] }}
+        run: |
+          echo "::error::Drift detection opens a pull request, so it needs propose_infra_change. The Gruntwork Developer Portal API withheld it from this run: $WITHHELD_MESSAGE"
+          exit 1
 
       - name: Checkout Pipelines Actions
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
