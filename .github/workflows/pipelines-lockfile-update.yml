@@ -87,12 +87,11 @@ jobs:
         shell: bash
         env:
           BRANCH: ${{ inputs.pipelines_lockfile_update_branch || 'lockfile-update' }}
-          BASE_REF: ${{ github.ref_name }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          # The branch is force-pushed, so it must be a dedicated one.
-          if [[ "$BRANCH" == "$DEFAULT_BRANCH" || "$BRANCH" == "$BASE_REF" ]]; then
-            echo "::error::pipelines_lockfile_update_branch '$BRANCH' is force-pushed, so it can't be the default branch or the branch this workflow ran on."
+          # The branch is force-pushed on every run: never let that overwrite the default branch.
+          if [[ "$BRANCH" == "$DEFAULT_BRANCH" ]]; then
+            echo "::error::pipelines_lockfile_update_branch '$BRANCH' is the default branch. The lock file branch is force-pushed on every run, so use a dedicated branch."
             exit 1
           fi
 

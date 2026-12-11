@@ -24,7 +24,7 @@ terragrunt run --provider-cache --no-dependency-outputs --all --non-interactive 
 
 The workflow fails before running anything if the repository's Terragrunt is older than `1.2.0`. `--no-dependency-outputs` only exists from `1.2.0` on; without it, dependency blocks call `output` to resolve their values, which needs cloud credentials and deployed state. Raise the `terragrunt` version in your `mise.toml` to fix it.
 
-If the command fails, the run fails and no pull request is opened. Otherwise only `.terraform.lock.hcl` files are committed, never the files Terragrunt generates in unit directories, and gitignored lock files are skipped. The commit is force-pushed to the pull request branch, so don't push your own commits to it, and the branch can't be the repository's default branch or the branch the workflow ran on. The pull request targets the branch the workflow ran on.
+If the command fails, the run fails and no pull request is opened. Otherwise only `.terraform.lock.hcl` files are committed, never the files Terragrunt generates in unit directories, and gitignored lock files are skipped. The commit is force-pushed to the pull request branch, so don't push your own commits to it, and the workflow refuses to use the repository's default branch. The pull request targets the branch the workflow ran on.
 
 Inputs:
 
