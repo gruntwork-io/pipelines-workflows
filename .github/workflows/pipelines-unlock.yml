@@ -47,7 +47,7 @@ on:
         description: "Override where we fetch pipelines from, used for internal testing"
       pipelines_cli_version:
         type: string
-        default: "v0.73.0"
+        default: "v0.74.1"
         description: "For Gruntwork internal testing - the version of the pipelines CLI to use"
       pipelines_actions_repo:
         type: string
@@ -55,7 +55,7 @@ on:
         description: "Repository to fetch pipelines actions from (e.g. use your org/repo for self-hosted)"
       pipelines_actions_ref:
         type: string
-        default: "v4.16.4"
+        default: "v4.17.0"
         description: "For Gruntwork internal testing - the ref of the pipelines actions to use"
       pipelines_credentials_repo:
         type: string
@@ -63,7 +63,7 @@ on:
         description: "Repository to fetch pipelines credentials from (e.g. use your org/repo for self-hosted)"
       pipelines_credentials_ref:
         type: string
-        default: "v2.1.0"
+        default: "v2.1.1"
         description: "For Gruntwork internal testing - the ref of the pipelines credentials to use"
 
     secrets:
