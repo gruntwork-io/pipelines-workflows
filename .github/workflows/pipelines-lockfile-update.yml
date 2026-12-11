@@ -1,0 +1,225 @@
+name: Pipelines
+run-name: Lockfile Update
+on:
+  workflow_call:
+    inputs:
+      # This field can be overriden to customize the runner used for pipelines
+      # workflows.
+      #
+      # IMPORTANT: To use self-hosted runners this workflow must be hosted in
+      # the same GitHub organization as your infra-live repository.
+      # See https://docs.github.com/en/actions/using-workflows/reusing-workflows#using-self-hosted-runners
+      #
+      # The value must be an escaped JSON string that will be decoded to the
+      # jobs.runs-on field
+      # See https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#jobsjob_idruns-on
+      #
+      # For example:
+      # - A simple github runner: "\"ubuntu-22.04\""
+      # - A list of labels: "[\"self-hosted\", \"linux\"]"
+      # - A map: "{group: \"ubuntu-runners\", labels: \"ubuntu-20.04-16core\"}"
+      runner:
+        type: string
+        default: '"ubuntu-latest"'
+      pipelines_lockfile_update_filter:
+        type: string
+        default: ""
+        description: "Terragrunt filter expression (--filter) limiting which units are updated. Empty updates every unit."
+      pipelines_lockfile_update_branch:
+        type: string
+        default: "lockfile-update"
+        description: "Branch the lock file commit is pushed to and the pull request is opened from"
+      api_base_url:
+        type: string
+        default: "https://api.prod.app.gruntwork.io/api/v1"
+      pipelines_binary_url:
+        type: string
+        default: ""
+        description: "Override where we fetch pipelines from, used for internal testing"
+      pipelines_cli_version:
+        type: string
+        default: "v0.73.0"
+        description: "For Gruntwork internal testing - the version of the pipelines CLI to use"
+      pipelines_actions_repo:
+        type: string
+        default: "gruntwork-io/pipelines-actions"
+        description: "Repository to fetch pipelines actions from (e.g. use your org/repo for self-hosted)"
+      pipelines_actions_ref:
+        type: string
+        default: "v4.16.4"
+        description: "For Gruntwork internal testing - the ref of the pipelines actions to use"
+      pipelines_credentials_repo:
+        type: string
+        default: "gruntwork-io/pipelines-credentials"
+        description: "Repository to fetch pipelines credentials from (e.g. use your org/repo for self-hosted)"
+      pipelines_credentials_ref:
+        type: string
+        default: "v2.1.0"
+        description: "For Gruntwork internal testing - the ref of the pipelines credentials to use"
+
+    secrets:
+      PIPELINES_READ_TOKEN:
+        required: false
+      PIPELINES_GRUNTWORK_READ_TOKEN:
+        required: false
+      PIPELINES_CUSTOMER_ORG_READ_TOKEN:
+        required: false
+      PR_CREATE_TOKEN:
+        required: false
+env:
+  PIPELINES_CLI_VERSION: ${{ inputs.pipelines_cli_version }}
+  PIPELINES_ACTIONS_REPO: ${{ inputs.pipelines_actions_repo }}
+  PIPELINES_ACTIONS_REF: ${{ inputs.pipelines_actions_ref }}
+  PIPELINES_CREDENTIALS_REPO: ${{ inputs.pipelines_credentials_repo }}
+  PIPELINES_CREDENTIALS_REF: ${{ inputs.pipelines_credentials_ref }}
+  BOILERPLATE_VERSION: v0.5.16
+  GRUNTWORK_INSTALLER_VERSION: v0.0.40
+
+jobs:
+  lockfile_update:
+    name: Update Lock Files
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    concurrency:
+      group: pipelines-lockfile-update-${{ github.repository }}-${{ inputs.pipelines_lockfile_update_branch || 'lockfile-update' }}
+      cancel-in-progress: false
+    steps:
+      - name: Validate inputs
+        shell: bash
+        env:
+          BRANCH: ${{ inputs.pipelines_lockfile_update_branch || 'lockfile-update' }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # The branch is force-pushed on every run: never let that overwrite the default branch.
+          if [[ "$BRANCH" == "$DEFAULT_BRANCH" ]]; then
+            echo "::error::pipelines_lockfile_update_branch '$BRANCH' is the default branch. The lock file branch is force-pushed on every run, so use a dedicated branch."
+            exit 1
+          fi
+
+      - name: Record workflow env vars
+        env:
+          PIPELINES_BINARY_URL: ${{ inputs.pipelines_binary_url }}
+        run: |
+          time_now=$(date -u +"%s")
+          echo "PIPELINES_JOB_START_TIME=$time_now" >> "$GITHUB_ENV"
+          echo "PIPELINES_BINARY_URL=$PIPELINES_BINARY_URL" >> "$GITHUB_ENV"
+      - name: Checkout Pipelines Credentials
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          path: pipelines-credentials
+          repository: ${{ env.PIPELINES_CREDENTIALS_REPO }}
+          ref: ${{ env.PIPELINES_CREDENTIALS_REF }}
+          persist-credentials: false
+
+      - name: Fetch Pipeline Tokens
+        id: pipelines-tokens
+        uses: ./pipelines-credentials
+        env:
+          PIPELINES_GRUNTWORK_READ_TOKEN: ${{ secrets.PIPELINES_GRUNTWORK_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
+          PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ secrets.PIPELINES_CUSTOMER_ORG_READ_TOKEN || secrets.PIPELINES_READ_TOKEN }}
+          PR_CREATE_TOKEN: ${{ secrets.PR_CREATE_TOKEN }}
+        with:
+          token_requests: |
+            [
+              {"name": "gruntwork_read", "path": "pipelines-read/gruntwork-io", "fallback_env": "PIPELINES_GRUNTWORK_READ_TOKEN"},
+              {"name": "customer_org_read", "path": "pipelines-read/${{ github.repository_owner }}", "fallback_env": "PIPELINES_CUSTOMER_ORG_READ_TOKEN"},
+              {"name": "propose_infra_change", "path": "propose-infra-change/${{ github.repository_owner }}", "fallback_env": "PR_CREATE_TOKEN"}
+            ]
+          api_base_url: ${{ inputs.api_base_url }}
+
+      - name: Checkout Pipelines Actions
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          path: pipelines-actions
+          repository: ${{ env.PIPELINES_ACTIONS_REPO }}
+          ref: ${{ env.PIPELINES_ACTIONS_REF }}
+          token: ${{ env.PIPELINES_ACTIONS_REPO == 'gruntwork-io/pipelines-actions' && fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read || fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
+          persist-credentials: false
+
+      - name: Check out repo code
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          path: infra-live-repo
+          fetch-depth: 0
+          token: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
+          persist-credentials: false
+
+      - name: Install Mise
+        id: mise-toml
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        with:
+          install: true
+          cache: true
+          version: 2026.11.3
+          working_directory: "./infra-live-repo"
+          # Keep shims ahead of tool dirs so per-directory mise.toml versions apply
+          export_path: false
+
+      - name: Check Terragrunt version
+        shell: bash
+        working-directory: ./infra-live-repo
+        run: |
+          version=$(terragrunt --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+          if [[ "$(printf '%s\n' 1.2.0 "$version" | sort -V | head -n 1)" != "1.2.0" ]]; then
+            echo "::error::Terragrunt >= 1.2.0 is required, found ${version:-unknown}. This workflow runs terragrunt with --no-dependency-outputs, which only exists from 1.2.0; without it, dependency blocks call 'output', which needs cloud credentials and deployed state, so units with dependencies fail. Upgrade terragrunt in your mise.toml."
+            exit 1
+          fi
+
+      - name: Install Pipelines CLI
+        uses: ./pipelines-actions/.github/actions/pipelines-install
+        with:
+          version: ${{ env.PIPELINES_CLI_VERSION }}
+          PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
+
+      - name: Configure code auth
+        uses: ./pipelines-actions/.github/actions/pipelines-code-auth
+        with:
+          PIPELINES_GRUNTWORK_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).gruntwork_read }}
+          PIPELINES_CUSTOMER_ORG_READ_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).customer_org_read }}
+
+      - name: Resolve Commit Author
+        id: commit-author
+        uses: ./pipelines-actions/.github/actions/pipelines-commit-author
+        with:
+          GH_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).propose_infra_change }}
+
+      - name: Update lock files
+        shell: bash
+        working-directory: ./infra-live-repo
+        env:
+          FILTER: ${{ inputs.pipelines_lockfile_update_filter }}
+        run: |
+          filter_args=()
+          if [[ -n "$FILTER" ]]; then
+            filter_args=(--filter "$FILTER")
+          fi
+          terragrunt run --provider-cache --no-dependency-outputs --all --non-interactive ${filter_args[@]+"${filter_args[@]}"} -- init -upgrade -backend=false
+
+      - name: Open pull request
+        shell: bash
+        working-directory: ./infra-live-repo
+        env:
+          GH_TOKEN: ${{ fromJson(steps.pipelines-tokens.outputs.tokens_json).propose_infra_change }}
+          AUTHOR_NAME: ${{ steps.commit-author.outputs.name }}
+          AUTHOR_EMAIL: ${{ steps.commit-author.outputs.email }}
+          BRANCH: ${{ inputs.pipelines_lockfile_update_branch || 'lockfile-update' }}
+          BASE_REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$GH_TOKEN"
+
+          # Stage only lock files: Terragrunt also writes generated files into unit directories.
+          git ls-files -z --modified --others --exclude-standard -- ':(glob)**/.terraform.lock.hcl' ':(exclude,glob)**/.terragrunt-cache/**' ':(exclude,glob)**/.terragrunt-stack/**' | xargs -0 -r git add --
+          if git diff --cached --quiet; then
+            echo "No provider lock files changed; no pull request created."
+            exit 0
+          fi
+
+          git -c user.name="$AUTHOR_NAME" -c user.email="$AUTHOR_EMAIL" commit --quiet -m "Update provider lock files"
+          # Configure code auth makes origin use the read-only token; a URL carrying credentials uses the PR token.
+          git push --force "https://x-access-token:${GH_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$BRANCH"
+
+          if [[ -z "$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open --json number --jq '.[0].number')" ]]; then
+            gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_REF" --head "$BRANCH" \
+              --title "Update provider lock files" \
+              --body "Updates the provider lock files with \`terragrunt run --all -- init -upgrade\`. See the [workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+          fi
